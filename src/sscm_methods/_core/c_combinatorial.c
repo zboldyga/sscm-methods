@@ -66,16 +66,16 @@ static inline double hg_log_pmf(int32_t tp, int32_t pos, int32_t n_c, int32_t N,
          - (lf[N] - lf[pos] - lf[N - pos]);
 }
 
-/* Exact upper-tail hypergeometric log p-value: ln P(X >= tp | N, n_c, pos) in ( -inf, 0.0 ] */
+/* Exact upper-tail hypergeometric log p-value: ln P(X >= tp | N, n_c, pos) in [ -inf, 0.0 ] */
 static inline double hg_log_pval(int32_t tp, int32_t pos, int32_t n_c, int32_t N, const double *lf) {
     int32_t min_tp = (n_c + pos > N) ? (n_c + pos - N) : 0;
     int32_t max_tp = (n_c < pos) ? n_c : pos;
     if (tp <= min_tp) return 0.0;
-    if (tp > max_tp) return 0.0;
+    if (tp > max_tp) return -INFINITY;
 
     int32_t mode = (int32_t)(((int64_t)(n_c + 1) * (int64_t)(pos + 1)) / (int64_t)(N + 2));
-    double cur_lp = hg_log_pmf(tp, pos, n_c, N, lf);
     if (tp >= mode) {
+        double cur_lp = hg_log_pmf(tp, pos, n_c, N, lf);
         double sum_rel = 1.0;
         double term = 1.0;
         for (int32_t j = tp; j < max_tp; j++) {
@@ -83,25 +83,42 @@ static inline double hg_log_pval(int32_t tp, int32_t pos, int32_t n_c, int32_t N
             double den = (double)(j + 1) * (double)(N - n_c - pos + j + 1);
             term *= num / den;
             sum_rel += term;
-            if (term < 1e-15 * sum_rel) break;
+            if (term < 1e-16 * sum_rel) break;
         }
         double lp = cur_lp + log(sum_rel);
         return lp > 0.0 ? 0.0 : lp;
     } else {
+        /* Sum strict lower tail P(X <= tp - 1) downward from tp - 1 (< mode) without log() in loop */
+        double prev_lp = hg_log_pmf(tp - 1, pos, n_c, N, lf);
+        double sum_rel = 1.0;
+        double term = 1.0;
+        for (int32_t j = tp - 1; j > min_tp; j--) {
+            double num = (double)j * (double)(N - n_c - pos + j);
+            double den = (double)(n_c - j + 1) * (double)(pos - j + 1);
+            term *= num / den;
+            sum_rel += term;
+            if (term < 1e-16 * sum_rel) break;
+        }
+        double lp_lower = prev_lp + log(sum_rel);
+        if (lp_lower < -1e-5) {
+            double p_low = exp(lp_lower);
+            return p_low >= 1.0 ? -INFINITY : log1p(-p_low);
+        }
+        /* Fallback when tp is extremely close to min_tp (upper tail ~ 1 - eps) */
         double lp_mode = hg_log_pmf(mode, pos, n_c, N, lf);
-        double sum_rel = 0.0;
-        double lp_j = cur_lp;
+        double sum_u = 0.0;
+        double lp_j = hg_log_pmf(tp, pos, n_c, N, lf);
         for (int32_t j = tp; j <= max_tp; j++) {
             double rel = exp(lp_j - lp_mode);
-            sum_rel += rel;
-            if (j > mode && rel < 1e-15 * sum_rel) break;
+            sum_u += rel;
+            if (j > mode && rel < 1e-16 * sum_u) break;
             if (j < max_tp) {
                 double num = (double)(n_c - j) * (double)(pos - j);
                 double den = (double)(j + 1) * (double)(N - n_c - pos + j + 1);
                 lp_j += log(num / den);
             }
         }
-        double lp = lp_mode + log(sum_rel);
+        double lp = lp_mode + log(sum_u);
         return lp > 0.0 ? 0.0 : lp;
     }
 }
@@ -167,7 +184,9 @@ static void sort_nz_desc(nz_entry *a, int32_t n) {
     }
 }
 
-/* Quickselect k-th smallest (0 <= k < n) in-place on double[n] */
+/* Quickselect k-th smallest (0 <= k < n) in-place on double[n] using 3-way Dutch National Flag partition
+ * (guaranteed O(n) even on heavily tied integer UMI counts, and preserves a[0..k-1] <= a[k] <= a[k+1..n-1]).
+ */
 static double quickselect_f64(double *a, int32_t n, int32_t k) {
     int32_t lo = 0;
     int32_t hi = n - 1;
@@ -187,21 +206,40 @@ static double quickselect_f64(double *a, int32_t n, int32_t k) {
         int32_t mid = lo + ((hi - lo) >> 1);
         if (a[mid] < a[lo]) { double t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
         if (a[hi] < a[lo])  { double t = a[lo]; a[lo] = a[hi];  a[hi] = t;  }
-        if (a[mid] < a[hi]) { double t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
-        double piv = a[hi];
-        int32_t i = lo;
-        for (int32_t j = lo; j < hi; j++) {
+        if (a[hi] < a[mid]) { double t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
+        double piv = a[mid];
+        int32_t lt = lo;
+        int32_t gt = hi;
+        int32_t j = lo;
+        while (j <= gt) {
             if (a[j] < piv) {
-                double t = a[i]; a[i] = a[j]; a[j] = t;
-                i++;
+                double t = a[lt]; a[lt] = a[j]; a[j] = t;
+                lt++;
+                j++;
+            } else if (a[j] > piv) {
+                double t = a[j]; a[j] = a[gt]; a[gt] = t;
+                gt--;
+            } else {
+                j++;
             }
         }
-        double t = a[i]; a[i] = a[hi]; a[hi] = t;
-        if (k == i) return a[k];
-        if (k < i) hi = i - 1;
-        else lo = i + 1;
+        if (k < lt) {
+            hi = lt - 1;
+        } else if (k > gt) {
+            lo = gt + 1;
+        } else {
+            return piv;
+        }
     }
     return a[lo];
+}
+
+/* Safe float64 split threshold guaranteeing lo_val <= thr < hi_val even for 1-ULP adjacent doubles */
+static inline double safe_split_thr(double lo_val, double hi_val) {
+    double mid = 0.5 * (lo_val + hi_val);
+    if (mid >= hi_val) mid = nextafter(hi_val, -INFINITY);
+    if (mid < lo_val) mid = lo_val;
+    return mid;
 }
 
 /* =========================================================================================
@@ -221,6 +259,7 @@ typedef struct {
     double xl_min_pct;
     int32_t xl_max_pos;
     double *thr_out;      /* [K, G] optimal threshold (either pos or neg depending on best enrichment) */
+    double *thr_pos_out;  /* [K, G] optimal positive-gate threshold */
     double *logp_pos_out; /* [K, G] best positive-gate log pval */
     double *logp_neg_out; /* [K, G] best negative-gate log pval */
     int32_t *tp_pos_out;  /* [K, G] */
@@ -243,6 +282,7 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
     for (int32_t k = 0; k < K; k++) {
         int64_t kg = (int64_t)k * c->G + g;
         c->thr_out[kg] = 0.0;
+        c->thr_pos_out[kg] = 0.0;
         c->logp_pos_out[kg] = 0.0;
         c->logp_neg_out[kg] = 0.0;
         c->tp_pos_out[kg] = 0;
@@ -290,8 +330,8 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
         }
         int32_t pos_before = b_start;
         int32_t pos_after = idx;
-        double thr_before = (b_start > 0) ? 0.5 * (arr[b_start - 1].val + v_cur) : (v_cur + 1e-6);
-        double thr_after = (idx < m) ? 0.5 * (v_cur + arr[idx].val) : 0.0;
+        double thr_before = (b_start > 0) ? safe_split_thr(v_cur, arr[b_start - 1].val) : (v_cur + 1e-6);
+        double thr_after = (idx < m) ? safe_split_thr(arr[idx].val, v_cur) : 0.0;
 
         /* 1. Before adding block: check g- (X <= thr_before) for clusters appearing in this block */
         if (pos_before >= 1) {
@@ -299,7 +339,7 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
             for (int32_t ti = 0; ti < n_touch; ti++) {
                 int32_t k = touched[ti];
                 int32_t n_c = c->clust_sizes[k];
-                int32_t x_min = (int32_t)ceil(c->xl_min_pct * (double)n_c);
+                int32_t x_min = (int32_t)ceil(c->xl_min_pct * (double)n_c - 1e-12);
                 if (x_min < 1) x_min = 1;
                 int32_t tp_neg = n_c - tp_cur[k];
                 if (tp_neg >= x_min && pos_neg < N) {
@@ -319,14 +359,13 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
             if (k >= 0 && k < K) tp_cur[k]++;
         }
 
-        /* 2. After adding block: check g+ (X > thr_after) for clusters appearing in this block */
+        /* 2. After adding block: check g+ (X > thr_after) strictly enforcing pos_after <= xl_max_pos */
         for (int32_t ti = 0; ti < n_touch; ti++) {
             int32_t k = touched[ti];
             in_blk[k] = 0;
             int32_t n_c = c->clust_sizes[k];
-            int32_t max_pos_k = c->xl_max_pos > n_c ? c->xl_max_pos : n_c;
-            if (pos_after <= max_pos_k) {
-                int32_t x_min = (int32_t)ceil(c->xl_min_pct * (double)n_c);
+            if (pos_after <= c->xl_max_pos) {
+                int32_t x_min = (int32_t)ceil(c->xl_min_pct * (double)n_c - 1e-12);
                 if (x_min < 1) x_min = 1;
                 int32_t tp = tp_cur[k];
                 if (tp >= x_min) {
@@ -348,7 +387,7 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
     if (pos_neg0 > 0 && pos_neg0 < N) {
         for (int32_t k = 0; k < K; k++) {
             int32_t n_c = c->clust_sizes[k];
-            int32_t x_min = (int32_t)ceil(c->xl_min_pct * (double)n_c);
+            int32_t x_min = (int32_t)ceil(c->xl_min_pct * (double)n_c - 1e-12);
             if (x_min < 1) x_min = 1;
             int32_t tp_neg = n_c - tp_cur[k];
             if (tp_neg >= x_min) {
@@ -364,6 +403,7 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
 
     for (int32_t k = 0; k < K; k++) {
         int64_t kg = (int64_t)k * c->G + g;
+        c->thr_pos_out[kg] = best_thr_pos[k];
         if (c->logp_pos_out[kg] <= c->logp_neg_out[kg] && c->logp_pos_out[kg] < 0.0) {
             c->thr_out[kg] = best_thr_pos[k];
         } else if (c->logp_neg_out[kg] < 0.0) {
@@ -379,21 +419,77 @@ static void xlmhg_col_worker(void *vctx, int64_t g64, int tid) {
     }
 }
 
+/* Exact Wagner (2015) XL-mHG dynamic programming recursion over (k, w) lattice paths */
+static double xlmhg_exact_pval_dp(int32_t N, int32_t K, int32_t X, int32_t L, double s_logp, const double *lf) {
+    if (s_logp >= -1e-15) return 1.0;
+    if (N <= 0 || K <= 0 || K >= N) return 1.0;
+    if (L > N) L = N;
+    if (X < 1) X = 1;
+    if (L < X) return 1.0;
+
+    int32_t W = N - K;
+    double *dp = (double *)calloc((size_t)(K + 1), sizeof(double));
+    if (!dp) return 1.0;
+    dp[0] = 1.0;
+    double pval = 0.0;
+
+    for (int32_t n = 1; n <= L; n++) {
+        double rem = (double)(N - (n - 1));
+        int32_t k_hi = n < K ? n : K;
+        int32_t k_lo = (n > W) ? (n - W) : 0;
+        for (int32_t k = k_hi; k >= k_lo; k--) {
+            int32_t w = n - k;
+            double p_stay = (w >= 1 && k <= n - 1) ? dp[k] * (double)(W - (w - 1)) / rem : 0.0;
+            double p_up = (k >= 1 && w <= W) ? dp[k - 1] * (double)(K - (k - 1)) / rem : 0.0;
+            double p_reach = p_stay + p_up;
+            if (p_reach > 0.0 && k >= X && hg_log_pval(k, n, K, N, lf) <= s_logp + 1e-12) {
+                pval += p_reach;
+                dp[k] = 0.0;
+            } else {
+                dp[k] = p_reach;
+            }
+        }
+        if (k_lo > 0) dp[k_lo - 1] = 0.0;
+    }
+    free(dp);
+    if (pval > 1.0) pval = 1.0;
+    if (pval < 0.0) pval = 0.0;
+    return pval;
+}
+
+static PyObject *py_comet_xlmhg_exact_pval(PyObject *self, PyObject *args) {
+    (void)self;
+    int N, K, X, L;
+    double s_logp;
+    if (!PyArg_ParseTuple(args, "iiiid", &N, &K, &X, &L, &s_logp)) {
+        return NULL;
+    }
+    if (N < 0) {
+        PyErr_SetString(PyExc_ValueError, "N must be >= 0");
+        return NULL;
+    }
+    double *lf = build_log_fact(N > 0 ? N : 1);
+    if (!lf) return PyErr_NoMemory();
+    double pval = xlmhg_exact_pval_dp(N, K, X, L, s_logp, lf);
+    free(lf);
+    return PyFloat_FromDouble(pval);
+}
+
 static PyObject *py_comet_singleton_xlmhg(PyObject *self, PyObject *args) {
     (void)self;
     int N, G, K, n_threads;
     double xl_min_pct, xl_max_frac;
-    PyObject *o_ip, *o_idx, *o_dat, *o_cl, *o_thr, *o_lpp, *o_lpn, *o_tpp, *o_posp;
-    if (!PyArg_ParseTuple(args, "iiiOOOOddiOOOOO",
+    PyObject *o_ip, *o_idx, *o_dat, *o_cl, *o_thr, *o_thrp, *o_lpp, *o_lpn, *o_tpp, *o_posp;
+    if (!PyArg_ParseTuple(args, "iiiOOOOddiOOOOOO",
                           &N, &G, &K,
                           &o_ip, &o_idx, &o_dat, &o_cl,
                           &xl_min_pct, &xl_max_frac, &n_threads,
-                          &o_thr, &o_lpp, &o_lpn, &o_tpp, &o_posp)) {
+                          &o_thr, &o_thrp, &o_lpp, &o_lpn, &o_tpp, &o_posp)) {
         return NULL;
     }
 
     Py_buffer b_ip = {0}, b_idx = {0}, b_dat = {0}, b_cl = {0};
-    Py_buffer b_thr = {0}, b_lpp = {0}, b_lpn = {0}, b_tpp = {0}, b_posp = {0};
+    Py_buffer b_thr = {0}, b_thrp = {0}, b_lpp = {0}, b_lpn = {0}, b_tpp = {0}, b_posp = {0};
     if (get_ro_buf(o_ip, &b_ip, (Py_ssize_t)(N + 1) * (Py_ssize_t)sizeof(int64_t), "indptr") < 0) return NULL;
     const int64_t *indptr = (const int64_t *)b_ip.buf;
     int64_t nnz = indptr[N];
@@ -404,6 +500,7 @@ static PyObject *py_comet_singleton_xlmhg(PyObject *self, PyObject *args) {
     Py_ssize_t kg_f64 = (Py_ssize_t)K * (Py_ssize_t)G * (Py_ssize_t)sizeof(double);
     Py_ssize_t kg_i32 = (Py_ssize_t)K * (Py_ssize_t)G * (Py_ssize_t)sizeof(int32_t);
     if (get_rw_buf(o_thr, &b_thr, kg_f64, "thr_out") < 0) goto fail;
+    if (get_rw_buf(o_thrp, &b_thrp, kg_f64, "thr_pos_out") < 0) goto fail;
     if (get_rw_buf(o_lpp, &b_lpp, kg_f64, "logp_pos_out") < 0) goto fail;
     if (get_rw_buf(o_lpn, &b_lpn, kg_f64, "logp_neg_out") < 0) goto fail;
     if (get_rw_buf(o_tpp, &b_tpp, kg_i32, "tp_pos_out") < 0) goto fail;
@@ -433,7 +530,9 @@ static PyObject *py_comet_singleton_xlmhg(PyObject *self, PyObject *args) {
         if (c_id >= 0 && c_id < K) clust_sizes[c_id]++;
     }
     for (int64_t p = 0; p < nnz; p++) {
-        col_ptr[indices[p] + 1]++;
+        if (data[p] > 0.0) {
+            col_ptr[indices[p] + 1]++;
+        }
     }
     int32_t max_col_nnz = 0;
     for (int32_t g = 0; g < G; g++) {
@@ -460,10 +559,12 @@ static PyObject *py_comet_singleton_xlmhg(PyObject *self, PyObject *args) {
         memcpy(head, col_ptr, (size_t)(G + 1) * sizeof(int64_t));
         for (int32_t r = 0; r < N; r++) {
             for (int64_t p = indptr[r]; p < indptr[r + 1]; p++) {
-                int32_t c_col = indices[p];
-                int64_t dst = head[c_col]++;
-                csc_row[dst] = r;
-                csc_val[dst] = data[p];
+                if (data[p] > 0.0) {
+                    int32_t c_col = indices[p];
+                    int64_t dst = head[c_col]++;
+                    csc_row[dst] = r;
+                    csc_val[dst] = data[p];
+                }
             }
         }
 
@@ -478,9 +579,11 @@ static PyObject *py_comet_singleton_xlmhg(PyObject *self, PyObject *args) {
         ctx.clust_sizes = clust_sizes;
         ctx.log_fact = log_fact;
         ctx.xl_min_pct = xl_min_pct;
-        ctx.xl_max_pos = (int32_t)floor(xl_max_frac * (double)N);
-        if (ctx.xl_max_pos < 1) ctx.xl_max_pos = 1;
+        ctx.xl_max_pos = (int32_t)floor(xl_max_frac * (double)N + 1e-12);
+        if (ctx.xl_max_pos < 0) ctx.xl_max_pos = 0;
+        if (ctx.xl_max_pos > N) ctx.xl_max_pos = N;
         ctx.thr_out = (double *)b_thr.buf;
+        ctx.thr_pos_out = (double *)b_thrp.buf;
         ctx.logp_pos_out = (double *)b_lpp.buf;
         ctx.logp_neg_out = (double *)b_lpn.buf;
         ctx.tp_pos_out = (int32_t *)b_tpp.buf;
@@ -506,7 +609,7 @@ static PyObject *py_comet_singleton_xlmhg(PyObject *self, PyObject *args) {
     Py_END_ALLOW_THREADS
 
     PyBuffer_Release(&b_ip); PyBuffer_Release(&b_idx); PyBuffer_Release(&b_dat); PyBuffer_Release(&b_cl);
-    PyBuffer_Release(&b_thr); PyBuffer_Release(&b_lpp); PyBuffer_Release(&b_lpn);
+    PyBuffer_Release(&b_thr); PyBuffer_Release(&b_thrp); PyBuffer_Release(&b_lpp); PyBuffer_Release(&b_lpn);
     PyBuffer_Release(&b_tpp); PyBuffer_Release(&b_posp);
     if (mem_err) return PyErr_NoMemory();
     Py_RETURN_NONE;
@@ -517,6 +620,7 @@ fail:
     if (b_dat.buf) PyBuffer_Release(&b_dat);
     if (b_cl.buf) PyBuffer_Release(&b_cl);
     if (b_thr.buf) PyBuffer_Release(&b_thr);
+    if (b_thrp.buf) PyBuffer_Release(&b_thrp);
     if (b_lpp.buf) PyBuffer_Release(&b_lpp);
     if (b_lpn.buf) PyBuffer_Release(&b_lpn);
     if (b_tpp.buf) PyBuffer_Release(&b_tpp);
@@ -672,6 +776,37 @@ static void pair_all_worker(void *vctx, int64_t i64, int tid) {
     }
 }
 
+/* Helper: copy & sanitize [M, W_in] and [W_in] uint64 bitmasks into [M, W_act] and [W_act]
+ * with all trailing padding bits (bit >= N) strictly masked to 0!
+ */
+static void sanitize_bitmasks_u64(
+    int32_t M,
+    int32_t W_in,
+    int32_t W_act,
+    int32_t N,
+    const uint64_t *masks_in,
+    const uint64_t *cmask_in,
+    uint64_t *masks_clean,
+    uint64_t *cmask_clean
+) {
+    if (W_act <= 0 || N <= 0) return;
+    uint64_t tail_mask = (N % 64 == 0) ? ~0ULL : ((1ULL << (N % 64)) - 1ULL);
+    for (int32_t w = 0; w < W_act; w++) {
+        uint64_t cv = (w < W_in) ? cmask_in[w] : 0ULL;
+        if (w == W_act - 1) cv &= tail_mask;
+        cmask_clean[w] = cv;
+    }
+    for (int32_t m = 0; m < M; m++) {
+        const uint64_t *src = masks_in + (int64_t)m * W_in;
+        uint64_t *dst = masks_clean + (int64_t)m * W_act;
+        for (int32_t w = 0; w < W_act; w++) {
+            uint64_t v = (w < W_in) ? src[w] : 0ULL;
+            if (w == W_act - 1) v &= tail_mask;
+            dst[w] = v;
+        }
+    }
+}
+
 static PyObject *py_comet_pairwise_all_counts(PyObject *self, PyObject *args) {
     (void)self;
     int M, W, N, n_threads;
@@ -698,47 +833,48 @@ static PyObject *py_comet_pairwise_all_counts(PyObject *self, PyObject *args) {
     if (get_rw_buf(o_tmm, &b_7, pair_bytes, "tp_mm") < 0) goto fail;
     if (get_rw_buf(o_pmm, &b_8, pair_bytes, "pos_mm") < 0) goto fail;
 
-    int32_t *c_words = (int32_t *)malloc((size_t)(W > 0 ? W : 1) * sizeof(int32_t));
+    int W_act = (N > 0) ? ((N + 63) / 64) : 0;
+    size_t mw_act = (size_t)(M > 0 ? M : 1) * (size_t)(W_act > 0 ? W_act : 1);
+    uint64_t *clean_masks = (uint64_t *)calloc(mw_act, sizeof(uint64_t));
+    uint64_t *clean_cmask = (uint64_t *)calloc((size_t)(W_act > 0 ? W_act : 1), sizeof(uint64_t));
+    int32_t *c_words = (int32_t *)malloc((size_t)(W_act > 0 ? W_act : 1) * sizeof(int32_t));
     int32_t *t1 = (int32_t *)malloc((size_t)(M > 0 ? M : 1) * sizeof(int32_t));
     int32_t *c1 = (int32_t *)malloc((size_t)(M > 0 ? M : 1) * sizeof(int32_t));
-    if (!c_words || !t1 || !c1) {
-        free(c_words); free(t1); free(c1);
+    if (!clean_masks || !clean_cmask || !c_words || !t1 || !c1) {
+        free(clean_masks); free(clean_cmask); free(c_words); free(t1); free(c1);
         PyErr_NoMemory();
         goto fail;
     }
 
     Py_BEGIN_ALLOW_THREADS
-    const uint64_t *masks = (const uint64_t *)b_m.buf;
-    const uint64_t *cmask = (const uint64_t *)b_cm.buf;
-    uint64_t tail_mask = (N % 64 == 0) ? ~0ULL : ((1ULL << (N % 64)) - 1ULL);
+    sanitize_bitmasks_u64(M, W, W_act, N, (const uint64_t *)b_m.buf, (const uint64_t *)b_cm.buf,
+                          clean_masks, clean_cmask);
     int32_t n_c = 0;
     int32_t n_cw = 0;
-    for (int32_t w = 0; w < W; w++) {
-        uint64_t cw_val = cmask[w];
-        if (w == W - 1 && N > 0) cw_val &= tail_mask;
+    for (int32_t w = 0; w < W_act; w++) {
+        uint64_t cw_val = clean_cmask[w];
         if (cw_val != 0ULL) {
             c_words[n_cw++] = w;
             n_c += sm_popcnt64(cw_val);
         }
     }
     for (int32_t m = 0; m < M; m++) {
-        const uint64_t *mm = masks + (int64_t)m * W;
+        const uint64_t *mm = clean_masks + (int64_t)m * W_act;
         int32_t s_t = 0;
         int32_t s_c = 0;
-        for (int32_t w = 0; w < W; w++) {
-            uint64_t v = (w == W - 1 && N > 0) ? (mm[w] & tail_mask) : mm[w];
-            s_t += sm_popcnt64(v);
+        for (int32_t w = 0; w < W_act; w++) {
+            s_t += sm_popcnt64(mm[w]);
         }
         for (int32_t cw = 0; cw < n_cw; cw++) {
             int32_t w = c_words[cw];
-            s_c += sm_popcnt64(cmask[w] & mm[w]);
+            s_c += sm_popcnt64(clean_cmask[w] & mm[w]);
         }
         t1[m] = s_t;
         c1[m] = s_c;
     }
     pair_all_ctx ctx = {
-        .M = M, .W = W, .N = N, .n_c = n_c, .n_cwords = n_cw,
-        .c_words = c_words, .masks_u64 = masks, .c_mask_u64 = cmask,
+        .M = M, .W = W_act, .N = N, .n_c = n_c, .n_cwords = n_cw,
+        .c_words = c_words, .masks_u64 = clean_masks, .c_mask_u64 = clean_cmask,
         .t1 = t1, .c1 = c1,
         .tp_pp = (int32_t *)b_1.buf, .pos_pp = (int32_t *)b_2.buf,
         .tp_pm = (int32_t *)b_3.buf, .pos_pm = (int32_t *)b_4.buf,
@@ -748,7 +884,7 @@ static PyObject *py_comet_pairwise_all_counts(PyObject *self, PyObject *args) {
     if (M > 1) {
         sm_parallel_for(M - 1, n_threads, 4, pair_all_worker, &ctx);
     }
-    free(c_words); free(t1); free(c1);
+    free(clean_masks); free(clean_cmask); free(c_words); free(t1); free(c1);
     Py_END_ALLOW_THREADS
 
     PyBuffer_Release(&b_m); PyBuffer_Release(&b_cm);
@@ -782,11 +918,16 @@ typedef struct {
     uint8_t gate_bits; /* bit d = 1 means '+', 0 means '-' */
 } gate_hit;
 
+/* Strict total order over candidate hits so parallel thread heap merges are 100% deterministic */
 static inline int hit_better(const gate_hit *a, const gate_hit *b) {
     if (a->log_p != b->log_p) return a->log_p < b->log_p;
     if (a->comb_sz != b->comb_sz) return a->comb_sz < b->comb_sz;
     if (a->fp != b->fp) return a->fp < b->fp;
-    return a->tp > b->tp;
+    if (a->tp != b->tp) return a->tp > b->tp;
+    if (a->g1 != b->g1) return a->g1 < b->g1;
+    if (a->g2 != b->g2) return a->g2 < b->g2;
+    if (a->g3 != b->g3) return a->g3 < b->g3;
+    return a->gate_bits > b->gate_bits;
 }
 
 typedef struct {
@@ -941,12 +1082,16 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
     if (get_rw_buf(o_lp, &b_lp, k_f64, "out_logp") < 0) goto fail;
 
     int nt = n_threads < 1 ? 1 : (n_threads > 32 ? 32 : n_threads);
-    int32_t *c_words = (int32_t *)malloc((size_t)(W > 0 ? W : 1) * sizeof(int32_t));
+    int W_act = (N > 0) ? ((N + 63) / 64) : 0;
+    size_t mw_act = (size_t)(M > 0 ? M : 1) * (size_t)(W_act > 0 ? W_act : 1);
+    uint64_t *clean_masks = (uint64_t *)calloc(mw_act, sizeof(uint64_t));
+    uint64_t *clean_cmask = (uint64_t *)calloc((size_t)(W_act > 0 ? W_act : 1), sizeof(uint64_t));
+    int32_t *c_words = (int32_t *)malloc((size_t)(W_act > 0 ? W_act : 1) * sizeof(int32_t));
     int32_t *t1 = (int32_t *)malloc((size_t)(M > 0 ? M : 1) * sizeof(int32_t));
     int32_t *c1 = (int32_t *)malloc((size_t)(M > 0 ? M : 1) * sizeof(int32_t));
     double *lf = build_log_fact(N);
     topk_heap tls_heaps[32] = {{0}};
-    int mem_err = (!c_words || !t1 || !c1 || !lf);
+    int mem_err = (!clean_masks || !clean_cmask || !c_words || !t1 || !c1 || !lf);
     for (int t = 0; t < nt && !mem_err; t++) {
         tls_heaps[t].buf = (gate_hit *)malloc((size_t)(top_k > 0 ? top_k : 1) * sizeof(gate_hit));
         if (!tls_heaps[t].buf) mem_err = 1;
@@ -957,32 +1102,31 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
     }
 
     int32_t n_found = 0;
-    if (!mem_err && M > 0 && top_k > 0) {
+    if (!mem_err && M > 0 && top_k > 0 && W_act > 0) {
         Py_BEGIN_ALLOW_THREADS
-        const uint64_t *masks = (const uint64_t *)b_m.buf;
-        const uint64_t *cmask = (const uint64_t *)b_cm.buf;
-        uint64_t tail_mask = (N % 64 == 0) ? ~0ULL : ((1ULL << (N % 64)) - 1ULL);
+        sanitize_bitmasks_u64(M, W, W_act, N, (const uint64_t *)b_m.buf, (const uint64_t *)b_cm.buf,
+                              clean_masks, clean_cmask);
+        const uint64_t *masks = clean_masks;
+        const uint64_t *cmask = clean_cmask;
         int32_t n_c = 0;
         int32_t n_cw = 0;
-        for (int32_t w = 0; w < W; w++) {
+        for (int32_t w = 0; w < W_act; w++) {
             uint64_t v = cmask[w];
-            if (w == W - 1 && N > 0) v &= tail_mask;
             if (v != 0ULL) {
                 c_words[n_cw++] = w;
                 n_c += sm_popcnt64(v);
             }
         }
-        int32_t min_tp = (int32_t)ceil(xl_min_pct * (double)n_c);
+        int32_t min_tp = (int32_t)ceil(xl_min_pct * (double)n_c - 1e-12);
         if (min_tp < 1) min_tp = 1;
 
         /* 1-gene gates (+ and -) */
         for (int32_t m = 0; m < M; m++) {
-            const uint64_t *mm = masks + (int64_t)m * W;
+            const uint64_t *mm = masks + (int64_t)m * W_act;
             int32_t s_t = 0;
             int32_t s_c = 0;
-            for (int32_t w = 0; w < W; w++) {
-                uint64_t v = (w == W - 1 && N > 0) ? (mm[w] & tail_mask) : mm[w];
-                s_t += sm_popcnt64(v);
+            for (int32_t w = 0; w < W_act; w++) {
+                s_t += sm_popcnt64(mm[w]);
             }
             for (int32_t cw = 0; cw < n_cw; cw++) {
                 int32_t w = c_words[cw];
@@ -1021,7 +1165,7 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
         /* 2-gene gates (all M*(M-1)/2 pairs x 4 gates) */
         if (max_comb >= 2 && M >= 2) {
             scan_pair_ctx pctx = {
-                .M = M, .W = W, .N = N, .n_c = n_c, .min_tp = min_tp,
+                .M = M, .W = W_act, .N = N, .n_c = n_c, .min_tp = min_tp,
                 .n_cwords = n_cw, .c_words = c_words, .masks_u64 = masks,
                 .c_mask_u64 = cmask, .t1 = t1, .c1 = c1, .log_fact = lf,
                 .tls_heaps = tls_heaps
@@ -1051,20 +1195,19 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
                 int32_t Mp = M < max_trip_cand ? M : max_trip_cand;
                 int32_t *t2 = (int32_t *)calloc((size_t)Mp * (size_t)Mp, sizeof(int32_t));
                 int32_t *c2 = (int32_t *)calloc((size_t)Mp * (size_t)Mp, sizeof(int32_t));
-                uint64_t *m12 = (uint64_t *)malloc((size_t)(W > 0 ? W : 1) * sizeof(uint64_t));
+                uint64_t *m12 = (uint64_t *)malloc((size_t)W_act * sizeof(uint64_t));
                 if (t2 && c2 && m12) {
                     for (int32_t i = 0; i < Mp; i++) {
-                        const uint64_t *mi = masks + (int64_t)i * W;
+                        const uint64_t *mi = masks + (int64_t)i * W_act;
                         for (int32_t j = i + 1; j < Mp; j++) {
-                            const uint64_t *mj = masks + (int64_t)j * W;
+                            const uint64_t *mj = masks + (int64_t)j * W_act;
                             int32_t s_c = 0, s_t = 0;
                             for (int32_t cw = 0; cw < n_cw; cw++) {
                                 int32_t w = c_words[cw];
                                 s_c += sm_popcnt64(cmask[w] & mi[w] & mj[w]);
                             }
-                            for (int32_t w = 0; w < W; w++) {
-                                uint64_t v = (w == W - 1 && N > 0) ? ((mi[w] & mj[w]) & tail_mask) : (mi[w] & mj[w]);
-                                s_t += sm_popcnt64(v);
+                            for (int32_t w = 0; w < W_act; w++) {
+                                s_t += sm_popcnt64(mi[w] & mj[w]);
                             }
                             c2[i * Mp + j] = s_c;
                             t2[i * Mp + j] = s_t;
@@ -1073,15 +1216,15 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
 
                     static const uint8_t gb3[8] = { 7, 3, 5, 6, 1, 2, 4, 0 };
                     for (int32_t i = 0; i < Mp - 2; i++) {
-                        const uint64_t *mi = masks + (int64_t)i * W;
+                        const uint64_t *mi = masks + (int64_t)i * W_act;
                         for (int32_t j = i + 1; j < Mp - 1; j++) {
-                            const uint64_t *mj = masks + (int64_t)j * W;
-                            for (int32_t w = 0; w < W; w++) m12[w] = mi[w] & mj[w];
+                            const uint64_t *mj = masks + (int64_t)j * W_act;
+                            for (int32_t w = 0; w < W_act; w++) m12[w] = mi[w] & mj[w];
                             int32_t c_ij = c2[i * Mp + j];
                             int32_t t_ij = t2[i * Mp + j];
 
                             for (int32_t k = j + 1; k < Mp; k++) {
-                                const uint64_t *mk = masks + (int64_t)k * W;
+                                const uint64_t *mk = masks + (int64_t)k * W_act;
                                 int32_t c111 = 0;
                                 for (int32_t cw = 0; cw < n_cw; cw++) {
                                     int32_t w = c_words[cw];
@@ -1109,9 +1252,8 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
                                 if (!viable) continue;
 
                                 int32_t t111 = 0;
-                                for (int32_t w = 0; w < W; w++) {
-                                    uint64_t v = (w == W - 1 && N > 0) ? ((m12[w] & mk[w]) & tail_mask) : (m12[w] & mk[w]);
-                                    t111 += sm_popcnt64(v);
+                                for (int32_t w = 0; w < W_act; w++) {
+                                    t111 += sm_popcnt64(m12[w] & mk[w]);
                                 }
                                 int32_t t_ik = t2[i * Mp + k];
                                 int32_t t_jk = t2[j * Mp + k];
@@ -1184,7 +1326,7 @@ static PyObject *py_comet_scan_cluster_gates(PyObject *self, PyObject *args) {
     }
 
     for (int t = 0; t < nt; t++) free(tls_heaps[t].buf);
-    free(c_words); free(t1); free(c1); free(lf);
+    free(clean_masks); free(clean_cmask); free(c_words); free(t1); free(c1); free(lf);
 
     PyBuffer_Release(&b_m); PyBuffer_Release(&b_cm);
     PyBuffer_Release(&b_g1); PyBuffer_Release(&b_g2); PyBuffer_Release(&b_g3);
@@ -2227,34 +2369,41 @@ static PyObject *py_eval_fbeta_barcodes(PyObject *self, PyObject *args) {
     leaf_stat leaves[256];
     for (int32_t mask = 1; mask < n_masks; mask++) {
         int n_sub = sm_popcnt64((uint64_t)mask);
-        int eff_d = n_sub + 1;
+        int eff_d = n_sub;
         if (eff_d > max_depth) eff_d = max_depth;
         if (eff_d > 7) eff_d = 7;
 
-        /* Fit on full sample with min_leaf regularization & select precision-ordered leaf prefix maximizing F_beta */
+        /* Fit on full sample with min_leaf regularization & select precision-ordered POSITIVE leaf prefix maximizing F_beta.
+         * In left-first DFS (X_q <= thr goes left), leaves[0] (when n_leaves >= 2) is the all-low rejection leaf
+         * where EVERY marker gene is <= threshold; NS-Forest v4 strictly selects positive-expression markers!
+         */
         for (int32_t i = 0; i < N; i++) rows[i] = i;
         int32_t n_leaves = 0;
         eval_cart_subset_rec(X_q, y_bin, M_eval, (uint32_t)mask, rows, tmp_r, 0, N,
                              0, eff_d, min_leaf, pos_w, leaves, &n_leaves);
 
-        /* Sort leaves descending by precision */
-        for (int32_t i = 1; i < n_leaves; i++) {
-            leaf_stat key = leaves[i];
+        int32_t start_lf = (n_leaves >= 2) ? 1 : 0;
+        leaf_stat *pos_leaves = leaves + start_lf;
+        int32_t n_pos_lf = n_leaves - start_lf;
+
+        /* Sort positive-branch leaves descending by precision */
+        for (int32_t i = 1; i < n_pos_lf; i++) {
+            leaf_stat key = pos_leaves[i];
             int32_t j = i - 1;
-            while (j >= 0 && leaves[j].prec < key.prec) {
-                leaves[j + 1] = leaves[j];
+            while (j >= 0 && pos_leaves[j].prec < key.prec) {
+                pos_leaves[j + 1] = pos_leaves[j];
                 j--;
             }
-            leaves[j + 1] = key;
+            pos_leaves[j + 1] = key;
         }
 
         double best_f = 0.0, best_p = 0.0, best_r = 0.0;
         int32_t best_tp = 0, best_fp = 0;
         int32_t cum_tp = 0, cum_fp = 0;
-        for (int32_t i = 0; i < n_leaves; i++) {
-            if (leaves[i].tp == 0) break;
-            cum_tp += leaves[i].tp;
-            cum_fp += leaves[i].fp;
+        for (int32_t i = 0; i < n_pos_lf; i++) {
+            if (pos_leaves[i].tp == 0) break;
+            cum_tp += pos_leaves[i].tp;
+            cum_fp += pos_leaves[i].fp;
             double ppv = (double)cum_tp / (double)(cum_tp + cum_fp);
             double rec = n_pos_tot > 0 ? (double)cum_tp / (double)n_pos_tot : 0.0;
             double denom = b2 * ppv + rec;
@@ -2343,12 +2492,12 @@ static void nb_fit_worker(void *vctx, int64_t g64, int tid) {
     if (r < 0.02) r = 0.02;
     if (r > 1000.0) r = 1000.0;
 
-    /* 6 damped Newton iterations in theta = ln(r) using 64-entry digamma/trigamma recurrence LUT! */
+    /* Up to 12 damped Newton + IRLS iterations in (beta, theta = ln(r)) using 64-entry digamma/trigamma LUT */
     double theta = log(r);
     double psi_lut[64];
     double tri_lut[64];
 
-    for (int iter = 0; iter < 6; iter++) {
+    for (int iter = 0; iter < 12; iter++) {
         r = exp(theta);
         psi_lut[0] = 0.0;
         tri_lut[0] = 0.0;
@@ -2375,9 +2524,9 @@ static void nb_fit_worker(void *vctx, int64_t g64, int tid) {
             }
         }
 
-        /* Smooth library-size terms across cells + 1 Fisher scoring step on beta */
-        double score_b = 0.0;
-        double info_b = 0.0;
+        /* Smooth library-size terms across cells + IRLS fixed-point update on beta */
+        double w_num = 0.0;
+        double w_den = 0.0;
         int64_t p_cur = p0;
         for (int32_t i = 0; i < N; i++) {
             double li = c->lib_sizes[i];
@@ -2390,19 +2539,18 @@ static void nb_fit_worker(void *vctx, int64_t g64, int tid) {
             double inv_d = 1.0 / denom;
             grad_r += log(r * inv_d) + (mu - x) * inv_d;
             hess_rr += (1.0 / r) - inv_d - (mu - x) * inv_d * inv_d;
-            /*Wait: check second derivative of r*ln(r/(r+mu)) - x*ln(r+mu) w.r.t. r:
-             * d/dr [ r ln r - r ln(r+mu) - x ln(r+mu) ] = ln(r/(r+mu)) + 1 - r/(r+mu) - x/(r+mu) = ln(r/(r+mu)) + (mu - x)/(r+mu)
-             * d^2/dr^2 = 1/r - 1/(r+mu) - (mu - x)/(r+mu)^2 = mu/(r*(r+mu)) - (mu - x)/(r+mu)^2! Exact!
-             */
-            score_b += r * li * (x - mu) * inv_d / (mu > 1e-15 ? mu : 1e-15) * beta;
-            info_b += (r * li * li) * inv_d / (mu > 1e-15 ? mu : 1e-15) * beta;
+            double wi = r * inv_d;
+            w_num += wi * x;
+            w_den += wi * li;
         }
-        (void)score_b; (void)info_b;
+        if (w_den > 1e-15 && w_num > 0.0) {
+            beta = w_num / w_den;
+        }
 
         /* Transform to unconstrained theta = ln(r): dL/dtheta = r * grad_r, d2L/dtheta2 = r^2 * hess_rr + r * grad_r */
         double g_th = r * grad_r;
         double h_th = r * r * hess_rr + g_th;
-        if (fabs(g_th) < 1e-6 * (double)N) break;
+        if (fabs(g_th) < 1e-7 * (double)N && iter >= 2) break;
         double step = (h_th < -1e-9) ? (-g_th / h_th) : (0.25 * (g_th > 0.0 ? 1.0 : -1.0));
         if (step > 1.5) step = 1.5;
         if (step < -1.5) step = -1.5;
@@ -2541,13 +2689,15 @@ static inline int32_t nb_quantile_nonzero(double u, double mu, double r, double 
         double pmf = p0;
         double cdf = p0;
         int32_t x = 0;
-        while (cdf < u && x < 4096) {
+        while (cdf < u && x < 32768) {
             x++;
             pmf *= ((double)(x - 1) + r) * q / (double)x;
             cdf += pmf;
             if (pmf < 1e-16 * cdf && x > mu) break;
         }
-        return x < 1 ? 1 : x;
+        if (cdf >= u || x < 32768) {
+            return x < 1 ? 1 : x;
+        }
     }
 
     /* Large-mean normal/Cornish-Fisher inversion */
@@ -2577,45 +2727,56 @@ typedef struct {
     double *tls_zsq;    /* [nt, M] */
 } copula_chunk_ctx;
 
+static inline double norm_pdf_at_ndtri(double p) {
+    if (p <= 1e-15 || p >= 1.0 - 1e-15) return 0.0;
+    double z = sm_ndtri(p);
+    return 0.39894228040143267794 * exp(-0.5 * z * z);
+}
+
 static void copula_row_worker(void *vctx, int64_t i64, int tid) {
+    (void)tid;
     copula_chunk_ctx *c = (copula_chunk_ctx *)vctx;
     int32_t i = (int32_t)i64;
     int32_t M = c->M;
     double li = c->lib_blk[i];
     float *z_row = c->Z_blk + (int64_t)i * M;
-    double *zs = c->tls_zsum + (size_t)tid * (size_t)M;
-    double *zsq = c->tls_zsq + (size_t)tid * (size_t)M;
-
-    sm_rng rng;
-    sm_rng_seed(&rng, c->seed ^ ((uint64_t)(c->row_offset + i) * 0x9e3779b97f4a7c15ULL + 0x517cc1b727220a95ULL));
 
     int64_t ptr = c->indptr[i];
     int64_t p_end = c->indptr[i + 1];
 
+    /* Exact conditional expectation E[Z | F(x-1) < Phi(Z) <= F(x)] = (phi(a) - phi(b)) / (F(x) - F(x-1)):
+     * eliminates independent uniform tie-jitter attenuation on zero/sparse discrete counts!
+     */
     for (int32_t g = 0; g < M; g++) {
         double mu = li * c->beta[g];
         double r = c->r_disp[g];
-        double v = sm_rng_u01_open(&rng);
-        double u;
+        double c_prev = 0.0;
+        double c_cur;
 
         if (ptr < p_end && c->indices[ptr] == g) {
             int32_t x = c->data[ptr++];
             if (x > 0) {
-                double c_prev, c_cur;
                 nb_cdf_pair(x, mu, r, &c_prev, &c_cur);
-                u = c_prev + v * (c_cur - c_prev);
             } else {
-                double p0 = (mu <= 1e-15) ? 1.0 : exp(r * log(r / (r + mu)));
-                u = v * p0;
+                c_cur = (mu <= 1e-15) ? 1.0 : exp(r * log(r / (r + mu)));
             }
         } else {
-            double p0 = (mu <= 1e-15) ? 1.0 : exp(r * log(r / (r + mu)));
-            u = v * p0;
+            c_cur = (mu <= 1e-15) ? 1.0 : exp(r * log(r / (r + mu)));
         }
-        double z = sm_ndtri(u);
-        z_row[g] = (float)z;
-        zs[g] += z;
-        zsq[g] += z * z;
+
+        double mass = c_cur - c_prev;
+        double z_bar;
+        if (mass > 1e-13) {
+            double phi_a = norm_pdf_at_ndtri(c_prev);
+            double phi_b = norm_pdf_at_ndtri(c_cur);
+            z_bar = (phi_a - phi_b) / mass;
+        } else {
+            double u_mid = 0.5 * (c_prev + c_cur);
+            z_bar = sm_ndtri(u_mid);
+        }
+        if (z_bar < -8.0) z_bar = -8.0;
+        if (z_bar > 8.0) z_bar = 8.0;
+        z_row[g] = (float)z_bar;
     }
 }
 
@@ -2645,7 +2806,8 @@ static PyObject *py_copula_accum_chunk_ssyrk(PyObject *self, PyObject *args) {
     if (get_rw_buf(o_zsq, &b_zsq, (Py_ssize_t)M * (Py_ssize_t)sizeof(double), "z_sumsq") < 0) goto fail;
 
     int nt = n_threads < 1 ? 1 : (n_threads > 32 ? 32 : n_threads);
-    float *Z_blk = (float *)malloc((size_t)(cur_B * M > 0 ? (size_t)cur_B * (size_t)M : 1) * sizeof(float));
+    size_t bm_sz = (size_t)(cur_B > 0 ? cur_B : 1) * (size_t)(M > 0 ? M : 1);
+    float *Z_blk = (float *)malloc(bm_sz * sizeof(float));
     double *tls_zsum = (double *)calloc((size_t)nt * (size_t)(M > 0 ? M : 1), sizeof(double));
     double *tls_zsq = (double *)calloc((size_t)nt * (size_t)(M > 0 ? M : 1), sizeof(double));
     if (!Z_blk || !tls_zsum || !tls_zsq) {
@@ -2664,14 +2826,17 @@ static PyObject *py_copula_accum_chunk_ssyrk(PyObject *self, PyObject *args) {
     };
     sm_parallel_for(cur_B, nt, 16, copula_row_worker, &ctx);
 
+    /* Accumulate z_sum and z_sq in deterministic row order from Z_blk so n_threads=1 vs 8 are bit-identical
+     * and exact moments match gram_f32 (Z_blk^T Z_blk).
+     */
     double *z_sum = (double *)b_zsum.buf;
     double *z_sq = (double *)b_zsq.buf;
-    for (int t = 0; t < nt; t++) {
-        const double *ts = tls_zsum + (size_t)t * (size_t)M;
-        const double *tq = tls_zsq + (size_t)t * (size_t)M;
+    for (int32_t r = 0; r < cur_B; r++) {
+        const float *zr = Z_blk + (int64_t)r * M;
         for (int32_t g = 0; g < M; g++) {
-            z_sum[g] += ts[g];
-            z_sq[g] += tq[g];
+            double vz = (double)zr[g];
+            z_sum[g] += vz;
+            z_sq[g] += vz * vz;
         }
     }
 
@@ -3256,28 +3421,34 @@ static PyObject *py_choir_multi_perm_rf(PyObject *self, PyObject *args) {
     };
     sm_parallel_for(P, n_threads, 1, choir_perm_worker, &ctx);
 
-    /* 4. Fast raw-count stratified-permutation null calibration preserving exact 1/lib_size log1p structure! */
+    /* 4. Fast raw-count stratified-permutation null calibration preserving BOTH exact 1/lib_size log1p
+     *    marginals AND pooled within-cluster correlated gene modules (half-normal variance recovery)!
+     */
     if (n_dd > 0 && N_sub >= 8 && M_hvg > 0) {
         int32_t *X_raw_base = (int32_t *)calloc(xq_sz, sizeof(int32_t));
         int32_t *X_raw_dd = (int32_t *)malloc(xq_sz * sizeof(int32_t));
         float *X_norm_dd = (float *)malloc(xq_sz * sizeof(float));
+        float *W_res = (float *)malloc(xq_sz * sizeof(float));
         uint8_t *X_dd_q = (uint8_t *)malloc(xq_sz * sizeof(uint8_t));
         double *non_hvg_lib = (double *)malloc((size_t)N_sub * sizeof(double));
         double *dd_lib = (double *)malloc((size_t)N_sub * sizeof(double));
         nz_entry *lib_ord = (nz_entry *)malloc((size_t)N_sub * sizeof(nz_entry));
         nz_entry *proj_ord = (nz_entry *)malloc((size_t)N_sub * sizeof(nz_entry));
         double *col_mu = (double *)malloc((size_t)M_hvg * sizeof(double));
-        double *dd_min = (double *)malloc((size_t)M_hvg * sizeof(double));
-        double *dd_sc = (double *)malloc((size_t)M_hvg * sizeof(double));
+        double *w_fac0 = (double *)calloc((size_t)M_hvg, sizeof(double));
+        double *w_fac1 = (double *)calloc((size_t)M_hvg, sizeof(double));
         double *v_vec = (double *)malloc((size_t)M_hvg * sizeof(double));
         double *v_nxt = (double *)malloc((size_t)M_hvg * sizeof(double));
         double *u_vec = (double *)malloc((size_t)N_sub * sizeof(double));
         uint64_t *dd_ybits = (uint64_t *)calloc((size_t)N_sub * 2, sizeof(uint64_t));
 
-        if (X_raw_base && X_raw_dd && X_norm_dd && X_dd_q && non_hvg_lib && dd_lib && lib_ord && proj_ord &&
-            col_mu && dd_min && dd_sc && v_vec && v_nxt && u_vec && dd_ybits) {
+        if (X_raw_base && X_raw_dd && X_norm_dd && W_res && X_dd_q && non_hvg_lib && dd_lib && lib_ord && proj_ord &&
+            col_mu && w_fac0 && w_fac1 && v_vec && v_nxt && u_vec && dd_ybits) {
             /* Store X_raw_base column-major [M_hvg, N_sub] so column shuffling is sequential! */
+            int32_t cnt_y0 = 0, cnt_y1 = 0;
             for (int32_t r = 0; r < N_sub; r++) {
+                if (y_true[r] == 0) cnt_y0++;
+                else cnt_y1++;
                 int64_t hvg_sum = 0;
                 for (int64_t p = indptr[r]; p < indptr[r + 1]; p++) {
                     int32_t x = raw_data[p];
@@ -3290,6 +3461,82 @@ static PyObject *py_choir_multi_perm_rf(PyObject *self, PyObject *args) {
                 lib_ord[r].row = r;
             }
             sort_nz_desc(lib_ord, N_sub);
+
+            /* Build pooled within-cluster residual matrix W_res [M_hvg, N_sub] (canceling between-cluster jumps!) */
+            for (int32_t g = 0; g < M_hvg; g++) {
+                const int32_t *col_raw = X_raw_base + (int64_t)g * N_sub;
+                float *w_col = W_res + (int64_t)g * N_sub;
+                double s0 = 0.0, s1 = 0.0;
+                for (int32_t r = 0; r < N_sub; r++) {
+                    int32_t x = col_raw[r];
+                    double inv_sf = lib_sub[r] > 0.0 ? (target_sum / lib_sub[r]) : 1.0;
+                    double v = x > 0 ? log1p((double)x * inv_sf) : 0.0;
+                    w_col[r] = (float)v;
+                    if (y_true[r] == 0) s0 += v;
+                    else s1 += v;
+                }
+                double m0 = cnt_y0 > 0 ? (s0 / (double)cnt_y0) : 0.0;
+                double m1 = cnt_y1 > 0 ? (s1 / (double)cnt_y1) : 0.0;
+                for (int32_t r = 0; r < N_sub; r++) {
+                    w_col[r] -= (float)(y_true[r] == 0 ? m0 : m1);
+                }
+            }
+
+            /* Extract top 2 pooled within-cluster correlated-module axes (w_fac0, w_fac1) via power iteration */
+            double *w_ptrs[2] = { w_fac0, w_fac1 };
+            double v_within[2] = { 0.0, 0.0 };
+            sm_rng wrng;
+            sm_rng_seed(&wrng, (uint64_t)seed_ull ^ 0x6a09e667f3bcc908ULL);
+            double dof_w = (double)(N_sub > 2 ? (N_sub - 2) : 1);
+
+            for (int f = 0; f < 2; f++) {
+                double *wf = w_ptrs[f];
+                double nw = 0.0;
+                for (int32_t g = 0; g < M_hvg; g++) {
+                    wf[g] = sm_rng_u01_open(&wrng) - 0.5;
+                    nw += wf[g] * wf[g];
+                }
+                nw = 1.0 / sqrt(nw > 1e-12 ? nw : 1.0);
+                for (int32_t g = 0; g < M_hvg; g++) wf[g] *= nw;
+
+                for (int it = 0; it < 6; it++) {
+                    memset(u_vec, 0, (size_t)N_sub * sizeof(double));
+                    for (int32_t g = 0; g < M_hvg; g++) {
+                        double wg = wf[g];
+                        const float *w_col = W_res + (int64_t)g * N_sub;
+                        for (int32_t r = 0; r < N_sub; r++) u_vec[r] += (double)w_col[r] * wg;
+                    }
+                    double nv = 0.0;
+                    for (int32_t g = 0; g < M_hvg; g++) {
+                        const float *w_col = W_res + (int64_t)g * N_sub;
+                        double acc = 0.0;
+                        for (int32_t r = 0; r < N_sub; r++) acc += (double)w_col[r] * u_vec[r];
+                        v_nxt[g] = acc;
+                        nv += acc * acc;
+                    }
+                    if (nv <= 1e-20) break;
+                    nv = 1.0 / sqrt(nv);
+                    for (int32_t g = 0; g < M_hvg; g++) wf[g] = v_nxt[g] * nv;
+                }
+                memset(u_vec, 0, (size_t)N_sub * sizeof(double));
+                for (int32_t g = 0; g < M_hvg; g++) {
+                    double wg = wf[g];
+                    const float *w_col = W_res + (int64_t)g * N_sub;
+                    for (int32_t r = 0; r < N_sub; r++) u_vec[r] += (double)w_col[r] * wg;
+                }
+                double ss_u = 0.0;
+                for (int32_t r = 0; r < N_sub; r++) ss_u += u_vec[r] * u_vec[r];
+                v_within[f] = ss_u / dof_w;
+                if (f == 0 && ss_u > 1e-12) {
+                    /* Deflate rank-1 within-cluster component before extracting second orthogonal module */
+                    for (int32_t g = 0; g < M_hvg; g++) {
+                        float wg = (float)wf[g];
+                        float *w_col = W_res + (int64_t)g * N_sub;
+                        for (int32_t r = 0; r < N_sub; r++) w_col[r] -= (float)u_vec[r] * wg;
+                    }
+                }
+            }
+
             int32_t n_strata = N_sub >= 128 ? 8 : (N_sub >= 32 ? 4 : 1);
 
             for (int r_dd = 0; r_dd < n_dd; r_dd++) {
@@ -3316,7 +3563,7 @@ static PyObject *py_choir_multi_perm_rf(PyObject *self, PyObject *args) {
                     }
                 }
 
-                /* Recompute null cell library sizes, true unscaled log1p float matrix X_norm_dd, & column-major X_dd_q */
+                /* Recompute null cell library sizes & initial permuted log1p float matrix X_norm_dd */
                 for (int32_t r = 0; r < N_sub; r++) dd_lib[r] = non_hvg_lib[r];
                 for (int32_t g = 0; g < M_hvg; g++) {
                     const int32_t *col_raw = X_raw_dd + (int64_t)g * N_sub;
@@ -3327,39 +3574,24 @@ static PyObject *py_choir_multi_perm_rf(PyObject *self, PyObject *args) {
                     dd_lib[r] = target_sum / dd_lib[r]; /* store inv_sf directly */
                 }
 
-                memset(X_dd_q, 0, xq_sz * sizeof(uint8_t));
                 for (int32_t g = 0; g < M_hvg; g++) {
                     const int32_t *col_raw = X_raw_dd + (int64_t)g * N_sub;
                     float *col_f = X_norm_dd + (int64_t)g * N_sub;
-                    uint8_t *col_q = X_dd_q + (int64_t)g * N_sub;
-                    double cmin = 1e300, cmax = -1e300, csum = 0.0;
+                    double csum = 0.0;
                     for (int32_t r = 0; r < N_sub; r++) {
                         int32_t x = col_raw[r];
                         if (x > 0) {
                             double v = log1p((double)x * dd_lib[r]);
                             col_f[r] = (float)v;
                             csum += v;
-                            if (v < cmin) cmin = v;
-                            if (v > cmax) cmax = v;
                         } else {
                             col_f[r] = 0.0f;
                         }
                     }
                     col_mu[g] = csum / (double)N_sub;
-                    double sc = (cmax > cmin + 1e-12) ? (254.0 / (cmax - cmin)) : 0.0;
-                    for (int32_t r = 0; r < N_sub; r++) {
-                        float vf = col_f[r];
-                        if (vf > 0.0f) {
-                            int bi = 1 + (int)(((double)vf - cmin) * sc);
-                            if (bi < 1) bi = 1;
-                            if (bi > 255) bi = 255;
-                            col_q[r] = (uint8_t)bi;
-                        }
-                    }
                 }
-                (void)dd_min; (void)dd_sc;
 
-                /* 6 power iterations on UNSCALED log1p floats X_norm_dd (matching Phase 1 PCA!) */
+                /* 6 power iterations on UNSCALED log1p floats X_norm_dd to find MP noise edge lam_mp_dd */
                 double norm_v = 0.0;
                 for (int32_t g = 0; g < M_hvg; g++) {
                     v_vec[g] = sm_rng_u01_open(&drng) - 0.5;
@@ -3392,6 +3624,115 @@ static PyObject *py_choir_multi_perm_rf(PyObject *self, PyObject *args) {
                     for (int32_t g = 0; g < M_hvg; g++) v_vec[g] = v_nxt[g] * nv;
                 }
 
+                /* Compute top Marchenko-Pastur eigenvalue lam_mp_dd of permuted uncorrelated X_norm_dd */
+                double dot_mv0 = 0.0;
+                for (int32_t g = 0; g < M_hvg; g++) dot_mv0 += col_mu[g] * v_vec[g];
+                for (int32_t i = 0; i < N_sub; i++) u_vec[i] = -dot_mv0;
+                for (int32_t g = 0; g < M_hvg; g++) {
+                    double vg = v_vec[g];
+                    const float *col_f = X_norm_dd + (int64_t)g * N_sub;
+                    for (int32_t i = 0; i < N_sub; i++) u_vec[i] += (double)col_f[i] * vg;
+                }
+                double ss_mp = 0.0;
+                for (int32_t i = 0; i < N_sub; i++) ss_mp += u_vec[i] * u_vec[i];
+                double lam_mp_dd = ss_mp / (double)(N_sub > 1 ? (N_sub - 1) : 1);
+
+                /* ONLY when pooled within-cluster variance strictly exceeds 1.25 * lam_mp_dd (indicating a true
+                 * continuous correlated gene module rather than MP noise or discrete cluster separation!),
+                 * inject unimodal Gaussian factor restoring full variance (1 / (1 - 2/pi) = 2.751938393884108).
+                 */
+                int injected = 0;
+                sm_rng frng;
+                sm_rng_seed(&frng, (uint64_t)seed_ull ^ ((uint64_t)(r_dd + 503) * 0xbf58476d1ce4e5b9ULL));
+                for (int f = 0; f < 2; f++) {
+                    if (v_within[f] > 1.25 * lam_mp_dd && v_within[f] > 1e-5) {
+                        injected = 1;
+                        const double *wf = w_ptrs[f];
+                        double extra_var = (v_within[f] - lam_mp_dd) * 2.751938393884108;
+                        double z_mean = 0.0;
+                        for (int32_t r = 0; r < N_sub; r++) {
+                            double z = sm_ndtri(sm_rng_u01_open(&frng));
+                            u_vec[r] = z;
+                            z_mean += z;
+                        }
+                        z_mean /= (double)N_sub;
+                        double z_ss = 0.0;
+                        for (int32_t r = 0; r < N_sub; r++) {
+                            u_vec[r] -= z_mean;
+                            z_ss += u_vec[r] * u_vec[r];
+                        }
+                        double amp = sqrt(extra_var * (double)N_sub / (z_ss > 1e-12 ? z_ss : 1.0));
+                        for (int32_t g = 0; g < M_hvg; g++) {
+                            double wg_amp = amp * wf[g];
+                            if (fabs(wg_amp) < 1e-9) continue;
+                            float *col_f = X_norm_dd + (int64_t)g * N_sub;
+                            for (int32_t r = 0; r < N_sub; r++) {
+                                double vn = (double)col_f[r] + wg_amp * u_vec[r];
+                                col_f[r] = vn > 0.0 ? (float)vn : 0.0f;
+                            }
+                        }
+                    }
+                }
+
+                /* Quantize X_norm_dd into column-major X_dd_q (& recompute PC1 u_vec if correlated module injected) */
+                memset(X_dd_q, 0, xq_sz * sizeof(uint8_t));
+                for (int32_t g = 0; g < M_hvg; g++) {
+                    const float *col_f = X_norm_dd + (int64_t)g * N_sub;
+                    uint8_t *col_q = X_dd_q + (int64_t)g * N_sub;
+                    double cmin = 1e300, cmax = -1e300, csum = 0.0;
+                    for (int32_t r = 0; r < N_sub; r++) {
+                        double vf = (double)col_f[r];
+                        if (vf > 0.0) {
+                            csum += vf;
+                            if (vf < cmin) cmin = vf;
+                            if (vf > cmax) cmax = vf;
+                        }
+                    }
+                    col_mu[g] = csum / (double)N_sub;
+                    double sc = (cmax > cmin + 1e-12) ? (254.0 / (cmax - cmin)) : 0.0;
+                    for (int32_t r = 0; r < N_sub; r++) {
+                        double vf = (double)col_f[r];
+                        if (vf > 0.0) {
+                            int bi = 1 + (int)((vf - cmin) * sc);
+                            if (bi < 1) bi = 1;
+                            if (bi > 255) bi = 255;
+                            col_q[r] = (uint8_t)bi;
+                        }
+                    }
+                }
+
+                if (injected) {
+                    double nv2 = 0.0;
+                    for (int32_t g = 0; g < M_hvg; g++) {
+                        v_vec[g] = w_ptrs[0][g];
+                        nv2 += v_vec[g] * v_vec[g];
+                    }
+                    nv2 = 1.0 / sqrt(nv2 > 1e-12 ? nv2 : 1.0);
+                    for (int32_t g = 0; g < M_hvg; g++) v_vec[g] *= nv2;
+                    for (int it = 0; it < 6; it++) {
+                        double dot_mv = 0.0;
+                        for (int32_t g = 0; g < M_hvg; g++) dot_mv += col_mu[g] * v_vec[g];
+                        for (int32_t i = 0; i < N_sub; i++) u_vec[i] = -dot_mv;
+                        for (int32_t g = 0; g < M_hvg; g++) {
+                            double vg = v_vec[g];
+                            const float *col_f = X_norm_dd + (int64_t)g * N_sub;
+                            for (int32_t i = 0; i < N_sub; i++) u_vec[i] += (double)col_f[i] * vg;
+                        }
+                        double sum_u = 0.0;
+                        for (int32_t i = 0; i < N_sub; i++) sum_u += u_vec[i];
+                        double nv = 0.0;
+                        for (int32_t g = 0; g < M_hvg; g++) {
+                            const float *col_f = X_norm_dd + (int64_t)g * N_sub;
+                            double acc = 0.0;
+                            for (int32_t i = 0; i < N_sub; i++) acc += (double)col_f[i] * u_vec[i];
+                            v_nxt[g] = acc - col_mu[g] * sum_u;
+                            nv += v_nxt[g] * v_nxt[g];
+                        }
+                        nv = 1.0 / sqrt(nv > 1e-12 ? nv : 1.0);
+                        for (int32_t g = 0; g < M_hvg; g++) v_vec[g] = v_nxt[g] * nv;
+                    }
+                }
+
                 for (int32_t i = 0; i < N_sub; i++) {
                     proj_ord[i].val = u_vec[i];
                     proj_ord[i].row = i;
@@ -3414,9 +3755,9 @@ static PyObject *py_choir_multi_perm_rf(PyObject *self, PyObject *args) {
                 dd_out[r_dd] = single_acc;
             }
         }
-        free(X_raw_base); free(X_raw_dd); free(X_norm_dd); free(X_dd_q);
+        free(X_raw_base); free(X_raw_dd); free(X_norm_dd); free(W_res); free(X_dd_q);
         free(non_hvg_lib); free(dd_lib); free(lib_ord); free(proj_ord);
-        free(col_mu); free(dd_min); free(dd_sc); free(v_vec); free(v_nxt); free(u_vec); free(dd_ybits);
+        free(col_mu); free(w_fac0); free(w_fac1); free(v_vec); free(v_nxt); free(u_vec); free(dd_ybits);
     }
 
     free(X_q); free(y_bits); free(c_min); free(c_max); free(perm_buf);
@@ -3443,6 +3784,7 @@ fail:
 
 static PyMethodDef CombinatorialMethods[] = {
     {"comet_singleton_xlmhg", py_comet_singleton_xlmhg, METH_VARARGS, "Multi-threaded XL-mHG singleton thresholding."},
+    {"comet_xlmhg_exact_pval", py_comet_xlmhg_exact_pval, METH_VARARGS, "Exact Wagner (2015) XL-mHG dynamic programming p-value."},
     {"comet_pack_bitmasks_csr", py_comet_pack_bitmasks_csr, METH_VARARGS, "Pack thresholded CSR columns into uint64 bitmasks."},
     {"comet_pairwise_all_counts", py_comet_pairwise_all_counts, METH_VARARGS, "Exact 4-gate pairwise contingency counts."},
     {"comet_scan_cluster_gates", py_comet_scan_cluster_gates, METH_VARARGS, "Branch-and-bound 1/2/3-gene COMET boolean gate scanner."},

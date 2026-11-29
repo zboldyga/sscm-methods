@@ -23,8 +23,8 @@ import pandas as pd
 import sscm
 
 from .._core.build_ext import load_or_build_c_module
-from .._input import PanelResult, prepare_matrix
-from .combinatorial import _encode_clusters
+from .._input import PanelResult
+from .combinatorial import _encode_clusters, _prepare_canonical_pm
 
 _C = load_or_build_c_module("_c_combinatorial", "c_combinatorial.c")
 
@@ -128,8 +128,10 @@ def spapros_probes(
         raise ValueError(f"n_probes must be >= 1, got {n_probes}")
     if not (0.0 < max_corr <= 1.0):
         raise ValueError(f"max_corr must be in (0, 1], got {max_corr}")
+    if not (0.0 <= min_expr_pct <= 1.0):
+        raise ValueError(f"min_expr_pct must be in [0, 1], got {min_expr_pct}")
 
-    pm = prepare_matrix(data, layer=layer)
+    pm = _prepare_canonical_pm(data, layer=layer)
     n_obs, n_vars = pm.n_obs, pm.n_vars
     nt = max(1, int(n_threads))
     var_names = pm.var_names if pm.var_names is not None else np.array([f"gene_{i}" for i in range(n_vars)])
@@ -148,7 +150,7 @@ def spapros_probes(
     q99_counts = np.zeros(n_vars, dtype=np.float64)
     if n_obs > 0 and n_vars > 0:
         pos_f = 0.99 * float(n_obs - 1)
-        min_nnz_for_q99 = max(1, n_obs - int(np.ceil(pos_f)))
+        min_nnz_for_q99 = max(1, n_obs - int(np.ceil(pos_f)) - 1)
         q99_cols = np.flatnonzero(gene_nnz >= min_nnz_for_q99).astype(np.int64)
         if len(q99_cols) > 0:
             csr_raw_q = pm.X_raw[:, q99_cols].tocsr()
@@ -275,13 +277,14 @@ def spapros_probes(
     corr_cand = _pearson_corr_from_sscm_gram(pm.X_norm[:, cand_cols])
 
     # Greedy correlation-constrained PCA selection (|R_{ij}| <= max_corr)
+    corr_tol = float(max_corr) - (1e-12 if max_corr < 1.0 else 0.0)
     cand_rank = np.argsort(cand_pca_scores, kind="mergesort")[::-1]
     selected_cpos: list[int] = []
     target_k = min(int(n_probes), len(valid_cols))
 
     for c_pos in cand_rank:
         cp = int(c_pos)
-        if len(selected_cpos) == 0 or float(np.max(np.abs(corr_cand[cp, selected_cpos]))) <= float(max_corr):
+        if len(selected_cpos) == 0 or float(np.max(np.abs(corr_cand[cp, selected_cpos]))) <= corr_tol:
             selected_cpos.append(cp)
             if len(selected_cpos) >= target_k:
                 break
@@ -296,7 +299,7 @@ def spapros_probes(
         selected_cpos = []
         for c_pos in cand_rank:
             cp = int(c_pos)
-            if len(selected_cpos) == 0 or float(np.max(np.abs(corr_cand[cp, selected_cpos]))) <= float(max_corr):
+            if len(selected_cpos) == 0 or float(np.max(np.abs(corr_cand[cp, selected_cpos]))) <= corr_tol:
                 selected_cpos.append(cp)
                 if len(selected_cpos) >= target_k:
                     break
@@ -367,7 +370,7 @@ def spapros_probes(
                 chosen_slot = -1
                 for slot in evict_candidates:
                     rem_cpos = [selected_cpos[s] for s in range(len(selected_cpos)) if s != slot]
-                    if len(rem_cpos) == 0 or float(np.max(np.abs(corr_cand[c_pos_de, rem_cpos]))) <= float(max_corr):
+                    if len(rem_cpos) == 0 or float(np.max(np.abs(corr_cand[c_pos_de, rem_cpos]))) <= corr_tol:
                         chosen_slot = slot
                         break
 

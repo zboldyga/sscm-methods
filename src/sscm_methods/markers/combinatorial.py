@@ -16,11 +16,50 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import sscm
 
 from .._core.build_ext import load_or_build_c_module
 from .._input import PanelResult, PreparedMatrix, prepare_matrix
 
 _C = load_or_build_c_module("_c_combinatorial", "c_combinatorial.c")
+
+
+def _prepare_canonical_pm(data: Any, *, layer: str | None = None) -> PreparedMatrix:
+    """Wrap `prepare_matrix` while canonicalizing lazy transformed expressions and transposed `.T` views."""
+    pm = prepare_matrix(data, layer=layer)
+    x_in = pm.X_raw
+    need_rebuild = False
+
+    if not getattr(x_in, "is_raw", True):
+        # Recover exact underlying raw integer count view from lazy transformed SSCMMatrix
+        x_base = sscm.SSCMMatrix(x_in._store, dtype=np.int32)
+        if getattr(x_in, "_row_idx", None) is not None:
+            x_base = x_base[x_in._row_idx]
+        if getattr(x_in, "_col_idx", None) is not None:
+            x_base = x_base[:, x_in._col_idx]
+        if getattr(x_in, "_T", False):
+            x_base = x_base.T
+        x_in = x_base
+        need_rebuild = True
+
+    if getattr(x_in, "_T", False):
+        # Re-encode transposed count view once with observations on rows (_T == False)
+        x_in = sscm.SSCMMatrix(x_in.tocsr(), dtype=np.int32)
+        need_rebuild = True
+
+    if not need_rebuild:
+        return pm
+
+    pm2 = prepare_matrix(x_in, target_sum=pm.target_sum)
+    pm2.obs = pm.obs
+    pm2.obs_names = pm.obs_names
+    pm2.var_names = pm.var_names
+    return pm2
+
+
+def xlmhg_exact_pval(n_obs: int, n_cluster: int, x_min: int, l_max: int, s_log_pval: float) -> float:
+    """Compute exact Wagner (2015) XL-mHG multiple-testing-adjusted p-value via lattice dynamic programming."""
+    return float(_C.comet_xlmhg_exact_pval(int(n_obs), int(n_cluster), int(x_min), int(l_max), float(s_log_pval)))
 
 
 def _encode_clusters(clusters: Any, pm: PreparedMatrix) -> tuple[np.ndarray, list[Any]]:
@@ -170,8 +209,12 @@ def comet_markers(
         raise ValueError(f"n_candidates must be >= 1, got {n_candidates}")
     if top_k_per_cluster < 1:
         raise ValueError(f"top_k_per_cluster must be >= 1, got {top_k_per_cluster}")
+    if not (0.0 <= xl_min_pct <= 1.0):
+        raise ValueError(f"xl_min_pct must be in [0, 1], got {xl_min_pct}")
+    if not (0.0 < xl_max_frac <= 1.0):
+        raise ValueError(f"xl_max_frac must be in (0, 1], got {xl_max_frac}")
 
-    pm = prepare_matrix(data, layer=layer)
+    pm = _prepare_canonical_pm(data, layer=layer)
     codes, cluster_names = _encode_clusters(clusters, pm)
     n_obs, n_vars = pm.n_obs, pm.n_vars
     n_clusters = len(cluster_names)
@@ -245,6 +288,7 @@ def comet_markers(
 
     # Step 1: Multi-threaded C11 XL-mHG singleton thresholding across all K clusters simultaneously
     thr_eg = np.zeros((n_clusters, g_expr), dtype=np.float64)
+    thr_pos = np.zeros((n_clusters, g_expr), dtype=np.float64)
     logp_pos = np.zeros((n_clusters, g_expr), dtype=np.float64)
     logp_neg = np.zeros((n_clusters, g_expr), dtype=np.float64)
     tp_pos = np.zeros((n_clusters, g_expr), dtype=np.int32)
@@ -262,6 +306,7 @@ def comet_markers(
         float(xl_max_frac),
         nt,
         thr_eg,
+        thr_pos,
         logp_pos,
         logp_neg,
         tp_pos,
@@ -270,7 +315,11 @@ def comet_markers(
 
     best_sister_k = np.argmin(logp_pos, axis=0)
     best_sister_lp = logp_pos[best_sister_k, np.arange(g_expr)]
-    best_sister_thr = thr_eg[best_sister_k, np.arange(g_expr)]
+    best_sister_thr = thr_pos[best_sister_k, np.arange(g_expr)]
+
+    logp_min = np.minimum(logp_pos, logp_neg)
+    own_informative_all = logp_min < -1e-9
+    eff_thr_eg = np.where(own_informative_all, thr_eg, best_sister_thr[None, :])
 
     w_words = (n_obs + 63) // 64
     clust_counts = np.bincount(codes, minlength=n_clusters)
@@ -308,14 +357,10 @@ def comet_markers(
             cand_local = np.asarray(chosen, dtype=np.int32)
 
         # Order cand_local by strongest singleton relevance in cluster k (so top M' feed max_comb=3 triplets)
-        rel_k = np.minimum(logp_pos[k, cand_local], logp_neg[k, cand_local])
+        rel_k = logp_min[k, cand_local]
         cand_local = np.ascontiguousarray(cand_local[np.argsort(rel_k, kind="mergesort")], dtype=np.int32)
         m_actual = len(cand_local)
-
-        # Use cluster k's optimal threshold when informative, otherwise best sister-cluster threshold
-        own_informative = np.minimum(logp_pos[k, cand_local], logp_neg[k, cand_local]) < -1e-9
-        thr_cand = np.where(own_informative, thr_eg[k, cand_local], best_sister_thr[cand_local])
-        thr_cand = np.ascontiguousarray(thr_cand, dtype=np.float64)
+        thr_cand = np.ascontiguousarray(eff_thr_eg[k, cand_local], dtype=np.float64)
 
         masks_u64 = np.empty((m_actual, w_words), dtype=np.uint64)
         _C.comet_pack_bitmasks_csr(
@@ -341,6 +386,7 @@ def comet_markers(
         out_fp = np.empty(top_k_per_cluster, dtype=np.int32)
         out_lp = np.empty(top_k_per_cluster, dtype=np.float64)
 
+        max_trip_cand = min(m_actual, 96)
         n_found = int(
             _C.comet_scan_cluster_gates(
                 m_actual,
@@ -351,7 +397,7 @@ def comet_markers(
                 int(max_comb),
                 int(top_k_per_cluster),
                 float(xl_min_pct),
-                36,
+                int(max_trip_cand),
                 nt,
                 out_g1,
                 out_g2,
@@ -417,9 +463,15 @@ def comet_markers(
     sel_genes = [str(var_names[i]) for i in sel_idx]
 
     full_thr = np.zeros((n_clusters, n_vars), dtype=np.float64)
+    full_lp_min = np.zeros((n_clusters, n_vars), dtype=np.float64)
     full_lp_pos = np.zeros((n_clusters, n_vars), dtype=np.float64)
-    full_thr[:, expr_cols] = thr_eg
+    full_lp_neg = np.zeros((n_clusters, n_vars), dtype=np.float64)
+    full_thr_pos = np.zeros((n_clusters, n_vars), dtype=np.float64)
+    full_thr[:, expr_cols] = eff_thr_eg
+    full_lp_min[:, expr_cols] = logp_min
     full_lp_pos[:, expr_cols] = logp_pos
+    full_lp_neg[:, expr_cols] = logp_neg
+    full_thr_pos[:, expr_cols] = thr_pos
 
     return PanelResult(
         method="comet",
@@ -429,7 +481,10 @@ def comet_markers(
         runtime_s=time.perf_counter() - t0,
         extra={
             "singleton_thresholds": full_thr,
-            "singleton_log_pvals": full_lp_pos,
+            "singleton_pos_thresholds": full_thr_pos,
+            "singleton_log_pvals": full_lp_min,
+            "singleton_log_pvals_pos": full_lp_pos,
+            "singleton_log_pvals_neg": full_lp_neg,
             "cluster_names": cluster_names,
             "max_comb": max_comb,
             "n_candidates": n_candidates,
@@ -468,20 +523,57 @@ def nsforest_markers(
     if n_eval < 1 or n_eval > 12:
         raise ValueError(f"n_eval must be in [1, 12], got {n_eval}")
 
-    pm = prepare_matrix(data, layer=layer)
+    pm = _prepare_canonical_pm(data, layer=layer)
     codes, cluster_names = _encode_clusters(clusters, pm)
     n_obs, n_vars = pm.n_obs, pm.n_vars
     n_clusters = len(cluster_names)
     nt = max(1, int(n_threads))
     var_names = pm.var_names if pm.var_names is not None else np.array([f"gene_{i}" for i in range(n_vars)])
 
+    if n_obs == 0 or n_vars == 0 or n_clusters <= 1:
+        empty_df = pd.DataFrame(
+            columns=[
+                "cluster",
+                "barcode_genes",
+                "barcode_indices",
+                "n_markers",
+                "f_beta",
+                "ppv",
+                "recall",
+                "TP",
+                "FP",
+                "FN",
+                "TN",
+                "on_target_fraction",
+                "mean_bes",
+            ]
+        )
+        return PanelResult(
+            method="nsforest",
+            selected_indices=np.zeros(0, dtype=np.int64),
+            selected_genes=[],
+            scores=empty_df,
+            runtime_s=time.perf_counter() - t0,
+            extra={
+                "cluster_medians": np.zeros((n_clusters, n_vars), dtype=np.float64),
+                "bes": np.zeros((n_clusters, n_vars), dtype=np.float64),
+                "gini_importance": np.zeros((n_clusters, n_vars), dtype=np.float64),
+                "top_candidates": {cn: [] for cn in cluster_names},
+                "cluster_names": cluster_names,
+                "beta": beta,
+            },
+        )
+
     # Step 1: 1-pass group_reduce zero-median filter + C11 exact quickselect medians + BES
     clust_counts = np.bincount(codes, minlength=n_clusters)
     red = pm.X_norm.group_reduce(codes, n_clusters, want_nnz=True, want_sum=True, want_sumsq=False)
     gnnz = red["nnz"]
     gsum = red["sum"]
+    tot_sum_all = gsum.sum(axis=0)
     with np.errstate(divide="ignore", invalid="ignore"):
         cluster_means = np.where(clust_counts[:, None] > 0, gsum / np.maximum(clust_counts[:, None], 1), 0.0)
+        rest_counts = np.maximum(n_obs - clust_counts[:, None], 1)
+        mean_rest = np.where(n_obs > clust_counts[:, None], (tot_sum_all[None, :] - gsum) / rest_counts, 0.0)
 
     need_nnz = ((clust_counts + 1) // 2)[:, None]
     active_kg = (gnnz >= need_nnz) & (clust_counts[:, None] > 0)
@@ -519,20 +611,21 @@ def nsforest_markers(
                 score_t = np.maximum(0.0, 1.0 - ratios).sum(axis=0) / denom_bes
                 bes[t_idx, pos_m] = np.clip(score_t, 0.0, 1.0)
 
-    # Step 2: Select L2-friendly RF feature pool preserving all positive-median / cluster-enriched genes
+    # Step 2: Select L2-friendly RF feature pool preserving all positive-median & up-regulated cluster markers
     max_rf_cols = min(256, max(128, n_clusters * max(n_top_candidates, 12)))
-    pos_med_cols = np.flatnonzero(cluster_medians.max(axis=0) > 0.0)
-    if len(pos_med_cols) >= min(n_vars, max(32, n_clusters * n_eval)) and len(pos_med_cols) <= max_rf_cols:
-        rf_cols = pos_med_cols.astype(np.int64)
-    else:
-        per_k_quota = max(n_top_candidates + 4, max_rf_cols // max(n_clusters, 1))
-        pool = np.zeros(n_vars, dtype=np.bool_)
-        mean_bg = cluster_means.mean(axis=0)
-        for k in range(n_clusters):
-            score_k = bes[k] + 0.25 * np.maximum(cluster_means[k] - mean_bg, 0.0)
-            top_k_idx = np.argsort(score_k)[::-1][: min(n_vars, per_k_quota)]
-            pool[top_k_idx] = True
-        rf_cols = np.flatnonzero(pool & (pm.X_raw.axis_nnz(axis=0) > 0)).astype(np.int64)
+    per_k_quota = max(n_top_candidates + 4, max_rf_cols // max(n_clusters, 1))
+    pool = np.zeros(n_vars, dtype=np.bool_)
+    pos_med_cols = np.flatnonzero(bes.max(axis=0) > 0.0)
+    if len(pos_med_cols) <= max_rf_cols // 2:
+        pool[pos_med_cols] = True
+    for k in range(n_clusters):
+        score_k = bes[k] + 0.35 * np.maximum(cluster_means[k] - mean_rest[k], 0.0)
+        top_k_idx = np.argsort(score_k, kind="mergesort")[::-1][: min(n_vars, per_k_quota)]
+        pool[top_k_idx[score_k[top_k_idx] > 0.0]] = True
+    expr_any = pm.X_raw.axis_nnz(axis=0) > 0
+    rf_cols = np.flatnonzero(pool & expr_any).astype(np.int64)
+    if len(rf_cols) == 0:
+        rf_cols = np.flatnonzero(expr_any)[:max_rf_cols].astype(np.int64)
 
     gini_importance = np.zeros((n_clusters, n_vars), dtype=np.float64)
     if len(rf_cols) > 0 and n_clusters > 1:
@@ -558,19 +651,24 @@ def nsforest_markers(
         )
         gini_importance[:, rf_cols] = gini_sub
 
-    # Step 3: Per-cluster candidate ranking + combinatorial F_beta shallow CART barcode selection
+    # Step 3: Per-cluster positive-marker candidate ranking + combinatorial F_beta shallow CART barcode selection
     eval_sets_per_k: list[np.ndarray] = []
     top_cands_per_k: dict[Any, list[str]] = {}
     union_eval_set: set[int] = set()
 
     for k in range(n_clusters):
-        pos_k = np.flatnonzero(cluster_medians[k] > 0.0)
-        if len(pos_k) < min(n_vars, n_eval):
-            # Supplement with top mean-enriched expressed genes if cluster has sparse (<50% nnz) markers
-            pos_mean = np.flatnonzero(cluster_means[k] > 0.0)
-            cand_pool = pos_mean if len(pos_mean) > 0 else np.arange(n_vars, dtype=np.int64)
+        # NS-Forest v4 strictly restricts markers to genes positively enriched in cluster k (BES > 0 or mean_k > mean_rest)
+        pos_bes = np.flatnonzero((cluster_medians[k] > 0.0) & (bes[k] > 0.0))
+        if len(pos_bes) >= min(n_vars, n_eval):
+            cand_pool = pos_bes
         else:
-            cand_pool = pos_k
+            up_mean = np.flatnonzero(cluster_means[k] > mean_rest[k] + 1e-12)
+            cand_union = np.union1d(pos_bes, up_mean)
+            if len(cand_union) > 0:
+                cand_pool = cand_union.astype(np.int64)
+            else:
+                pos_mean = np.flatnonzero(cluster_means[k] > 0.0)
+                cand_pool = pos_mean if len(pos_mean) > 0 else np.arange(n_vars, dtype=np.int64)
 
         if len(cand_pool) == 0:
             eval_sets_per_k.append(np.zeros(0, dtype=np.int64))
@@ -721,4 +819,5 @@ __all__ = [
     "comet_pairwise_contingency",
     "nsforest_markers",
     "pack_bool_bitmasks_u64",
+    "xlmhg_exact_pval",
 ]
