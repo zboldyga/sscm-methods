@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sscm-methods"
+version = "0.1.0"
+description = "High-performance single-cell differential expression, marker panel selection, and post-clustering inference powered by SSCM"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "sscm>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "scikit-learn>=1.4", "anndata>=0.10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
