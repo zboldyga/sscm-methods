@@ -123,9 +123,10 @@ def _parse_pseudotime_and_weights(
 
     W = np.maximum(np.where(np.isfinite(W) & np.isfinite(pt_raw), W, 0.0), 0.0)
     row_sums = W.sum(axis=1, keepdims=True)
-    W = np.divide(W, row_sums, out=np.full_like(W, 1.0 / max(L, 1)), where=row_sums > 0.0)
+    valid_cells = row_sums[:, 0] > 0.0
+    W = np.divide(W, row_sums, out=np.zeros_like(W), where=row_sums > 0.0)
     pt_clean = np.where(np.isfinite(pt_raw), pt_raw, 0.0)
-    return pt_clean, W
+    return pt_clean, W, valid_cells
 
 
 def _build_2d_quadrature_grid(
@@ -419,9 +420,32 @@ def tradeseq_gam(
 
     with sscm.num_threads(nt):
         pm = _prepare_sscm_count_input(data, layer=layer)
-        N, G = pm.n_obs, pm.n_vars
-        pt_mat, W_lin = _parse_pseudotime_and_weights(pm, pseudotime, cell_weights)
+        G = pm.n_vars
+        pt_mat, W_lin, valid_cells = _parse_pseudotime_and_weights(pm, pseudotime, cell_weights)
         L = W_lin.shape[1]
+
+        mean_lib = float(np.mean(pm.lib_sizes))
+        s_cell = np.where(pm.lib_sizes > 0.0, pm.lib_sizes / max(mean_lib, 1e-12), 1.0)
+        s_cell = np.ascontiguousarray(np.clip(s_cell, 1e-4, 1e4), dtype=np.float64)
+
+        X_fit = pm.X_raw
+        obs_df = _extract_obs_df(pm, None)
+        if not np.all(valid_cells):
+            n_act = int(valid_cells.sum())
+            if n_act < K + 1:
+                raise ValueError(
+                    f"tradeseq_gam requires at least {K + 1} cells with valid pseudotime and positive lineage weight, got {n_act}"
+                )
+            sel_rows = np.flatnonzero(valid_cells).astype(np.int64)
+            X_fit = X_fit[sel_rows]
+            s_cell = np.ascontiguousarray(s_cell[sel_rows], dtype=np.float64)
+            pt_mat = pt_mat[sel_rows]
+            W_lin = W_lin[sel_rows]
+            if obs_df is not None:
+                obs_df = obs_df.iloc[sel_rows]
+        N = int(X_fit.shape[0])
+        if N < K + 1:
+            raise ValueError(f"tradeseq_gam requires at least {K + 1} cells, got {N}")
 
         u_norm = np.zeros_like(pt_mat)
         knots_per_lineage: list[tuple[np.ndarray, int]] = []
@@ -439,7 +463,6 @@ def tradeseq_gam(
 
         cov_cols: list[np.ndarray] = []
         if covariates:
-            obs_df = _extract_obs_df(pm, None)
             if obs_df is None:
                 raise ValueError("Covariate names require `AnnData.obs`")
             cov_cols = _encode_covariate_columns(obs_df, covariates, center_numeric=True)
@@ -471,18 +494,14 @@ def tradeseq_gam(
         S_pen += 1e-6 * np.eye(p, dtype=np.float64)
         S_pen = np.ascontiguousarray(S_pen, dtype=np.float64)
 
-        mean_lib = float(np.mean(pm.lib_sizes))
-        s_cell = np.where(pm.lib_sizes > 0.0, pm.lib_sizes / max(mean_lib, 1.0), 1.0)
-        s_cell = np.ascontiguousarray(np.clip(s_cell, 1e-4, 1e4), dtype=np.float64)
-
-        # 1-Pass Poisson-GAM warm-start via `X_raw.T @ B_cell` + weighted Fisher solve
-        S_raw = np.asarray(pm.X_raw.T @ B_cell, dtype=np.float64)  # [G, p]
-        gene_nnz = np.asarray(pm.X_raw.getnnz(axis=0), dtype=np.int64)
-        gene_totals = np.asarray(pm.X_raw.sum(axis=0), dtype=np.float64)
+        # 1-Pass Poisson-GAM warm-start via `X_fit.T @ B_cell` + weighted Fisher solve
+        S_raw = np.asarray(X_fit.T @ B_cell, dtype=np.float64)  # [G, p]
+        gene_nnz = np.asarray(X_fit.getnnz(axis=0), dtype=np.int64)
+        gene_totals = np.asarray(X_fit.sum(axis=0), dtype=np.float64)
         sum_s = float(np.sum(s_cell))
 
         # Initialize each gene around its flat log-rate + 1-step penalized Poisson score update
-        r0_vec = (gene_totals + 0.25) / max(sum_s, 1.0)
+        r0_vec = (gene_totals + 0.25) / max(sum_s, 1e-12)
         beta_init = np.zeros((G, p), dtype=np.float64)
         beta_init[:, : L * K] = np.clip(np.log(r0_vec), -18.0, 12.0)[:, None]
         F_unit = (B_cell.T * s_cell[None, :]) @ B_cell  # [p, p]
@@ -511,7 +530,7 @@ def tradeseq_gam(
         alpha_out = np.zeros(G, dtype=np.float64)
 
         for c0, c1 in pm.tile_col_slabs(max_slab_cols=512):
-            sub_csc = pm.X_raw[:, c0:c1].tocsc()
+            sub_csc = X_fit[:, c0:c1].tocsc()
             ip = np.ascontiguousarray(sub_csc.indptr, dtype=np.int64)
             idx = np.ascontiguousarray(sub_csc.indices, dtype=np.int32)
             dat = np.ascontiguousarray(sub_csc.data, dtype=np.int32)
@@ -593,12 +612,20 @@ def pseudotime_de(
     nt = max(1, int(n_threads))
     K = max(3, int(n_knots))
     k_sp = K - 1
+    if k_sp > 64:
+        raise ValueError(f"n_knots={n_knots} exceeds maximum supported basis dimension 65")
     rng = np.random.default_rng(seed)
     c_mod = _get_c_mod()
 
     with sscm.num_threads(nt):
         pm = _prepare_sscm_count_input(data, layer=layer)
         N, G = pm.n_obs, pm.n_vars
+        mean_lib = float(np.mean(pm.lib_sizes))
+        s_cell_full = np.where(pm.lib_sizes > 0.0, pm.lib_sizes / max(mean_lib, 1e-12), 1.0)
+        s_cell_full = np.ascontiguousarray(np.clip(s_cell_full, 1e-4, 1e4), dtype=np.float64)
+
+        X_fit = pm.X_raw
+        s_cell = s_cell_full
         n_sub_default = max(K + 2, min(N, int(round(float(subsample_frac) * N))))
         k_pca = min(10, N - 1, G)
 
@@ -656,6 +683,37 @@ def pseudotime_de(
             if len(t_obs) != N:
                 raise ValueError(f"pseudotime length {len(t_obs)} != n_obs {N}")
 
+            finite_obs = np.isfinite(t_obs)
+            if not np.all(finite_obs):
+                valid_idx = np.flatnonzero(finite_obs).astype(np.int64)
+                if len(valid_idx) < K + 2:
+                    raise ValueError(
+                        f"pseudotime_de requires at least {K + 2} cells with finite pseudotime, got {len(valid_idx)}"
+                    )
+                inv_map = np.full(N, -1, dtype=np.int64)
+                inv_map[valid_idx] = np.arange(len(valid_idx), dtype=np.int64)
+                X_fit = X_fit[valid_idx]
+                s_cell = np.ascontiguousarray(s_cell_full[valid_idx], dtype=np.float64)
+                t_obs = t_obs[valid_idx]
+                N = len(valid_idx)
+                n_sub_default = max(K + 2, min(N, int(round(float(subsample_frac) * N))))
+                if subsamples is not None:
+                    if isinstance(subsamples, np.ndarray) and subsamples.ndim == 2 and subsamples.shape[1] == pm.n_obs:
+                        subsamples = subsamples[:, valid_idx]
+                    else:
+                        remapped = []
+                        for item in subsamples:
+                            if isinstance(item, tuple) and len(item) == 2:
+                                rb = np.asarray(item[0], dtype=np.int64)
+                                tb = np.asarray(item[1], dtype=np.float64)
+                                keep_m = (inv_map[rb] >= 0) & np.isfinite(tb)
+                                remapped.append((inv_map[rb[keep_m]], tb[keep_m]))
+                            else:
+                                rb = np.asarray(item, dtype=np.int64)
+                                keep_m = inv_map[rb] >= 0
+                                remapped.append(inv_map[rb[keep_m]])
+                        subsamples = remapped
+
             if subsamples is None:
                 B = max(1, int(n_subsamples))
                 for _ in range(B):
@@ -677,19 +735,16 @@ def pseudotime_de(
                         sub_pairs.append((rows_b, t_obs[rows_b]))
                 B = len(sub_pairs)
 
-        mean_lib = float(np.mean(pm.lib_sizes))
-        s_cell = np.where(pm.lib_sizes > 0.0, pm.lib_sizes / max(mean_lib, 1.0), 1.0)
-        s_cell = np.ascontiguousarray(np.clip(s_cell, 1e-4, 1e4), dtype=np.float64)
         s2_cell = s_cell * s_cell
 
         # 2. Estimate exact null NB rate & overdispersion per gene in C11 (<64 count-histogram LUT)
-        gene_nnz = np.asarray(pm.X_raw.getnnz(axis=0), dtype=np.int64)
-        gene_totals = np.asarray(pm.X_raw.sum(axis=0), dtype=np.float64)
-        r_null = np.ascontiguousarray(gene_totals / max(float(np.sum(s_cell)), 1.0), dtype=np.float64)
+        gene_nnz = np.asarray(X_fit.getnnz(axis=0), dtype=np.int64)
+        gene_totals = np.asarray(X_fit.sum(axis=0), dtype=np.float64)
+        r_null = np.ascontiguousarray(gene_totals / max(float(np.sum(s_cell)), 1e-12), dtype=np.float64)
         alpha_null = np.zeros(G, dtype=np.float64)
 
         for c0, c1 in pm.tile_col_slabs(max_slab_cols=512):
-            sub_csc = pm.X_raw[:, c0:c1].tocsc()
+            sub_csc = X_fit[:, c0:c1].tocsc()
             ip = np.ascontiguousarray(sub_csc.indptr, dtype=np.int64)
             idx = np.ascontiguousarray(sub_csc.indices, dtype=np.int32)
             dat = np.ascontiguousarray(sub_csc.data, dtype=np.int32)
@@ -724,7 +779,7 @@ def pseudotime_de(
             lam_vec[b_idx] = lam_base * (float(len(rows_b)) / float(N))
 
         # 4. Single multi-panel SSCM `rmatmul` pass across observed + all B null subsamples simultaneously!
-        U_all = np.ascontiguousarray(np.asarray(pm.X_raw.T @ B_stacked, dtype=np.float64))
+        U_all = np.ascontiguousarray(np.asarray(X_fit.T @ B_stacked, dtype=np.float64))
 
         # 5. C11 batched quadratic forms + per-gene Gamma MLE null fitting
         stat_obs = np.zeros(G, dtype=np.float64)
@@ -751,16 +806,18 @@ def pseudotime_de(
             padj[active] = bh_adjust(pval[active])
 
         # Compute directional end-vs-start log2FC summary along observed pseudotime in 1 vector dot
+        # (using exposure-proportional pseudocount rate so unequal library sizes induce zero log2FC bias!)
         q_lo = np.quantile(t_obs, 0.20)
         q_hi = np.quantile(t_obs, 0.80)
         hi_mask = (t_obs >= q_hi).astype(np.float64)
         lo_mask = (t_obs <= q_lo).astype(np.float64)
         w_contrast = np.column_stack([lo_mask, hi_mask])
-        sums_lh = np.asarray(pm.X_raw.T @ w_contrast, dtype=np.float64)  # [G, 2]
-        s_lo = max(float(s_cell @ lo_mask), 1.0)
-        s_hi = max(float(s_cell @ hi_mask), 1.0)
-        rate_lo = (sums_lh[:, 0] + 0.5) / (s_lo + 0.5)
-        rate_hi = (sums_lh[:, 1] + 0.5) / (s_hi + 0.5)
+        sums_lh = np.asarray(X_fit.T @ w_contrast, dtype=np.float64)  # [G, 2]
+        s_lo = max(float(s_cell @ lo_mask), 1e-12)
+        s_hi = max(float(s_cell @ hi_mask), 1e-12)
+        eps_rate = 0.5 / max(0.5 * (s_lo + s_hi), 1e-12)
+        rate_lo = (sums_lh[:, 0] / s_lo) + eps_rate
+        rate_hi = (sums_lh[:, 1] / s_hi) + eps_rate
         log2fc = np.where(active, np.log2(rate_hi / rate_lo), 0.0)
 
         table = pd.DataFrame({

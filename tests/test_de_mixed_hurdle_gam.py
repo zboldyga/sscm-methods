@@ -1,6 +1,6 @@
 """Comprehensive unit tests for `sscm_methods.de` GLM, NB-GLMM, Hurdle (`MAST`), and Trajectory GAM methods.
 
-Covers (19 tests):
+Covers (28 tests):
 1. Exact numerical match (`< 1e-6`) of `mast_hurdle` Part 1 (`bayesglm`) and Part 2 (OLS + Empirical Bayes)
    against brute-force per-gene `scipy.optimize` / `numpy.linalg.lstsq` oracles.
 2. Exact numerical match (`< 1e-8`) of `mast_hurdle` donor random-effects Woodbury REML log-likelihood
@@ -23,8 +23,13 @@ import pandas as pd
 import pytest
 import scipy.optimize as opt
 import scipy.sparse as sp
+import scipy.special as sc
+import scipy.stats as st
 import sscm
+import statsmodels.api as sm
+from statsmodels.regression.mixed_linear_model import MixedLM
 
+from sscm_methods._core.build_ext import load_or_build_c_module
 from sscm_methods.de import (
     TradeSeqGAMResult,
     mast_hurdle,
@@ -748,3 +753,578 @@ def test_all_zero_and_singleton_genes_handled_gracefully() -> None:
         assert bool(np.all(np.isfinite(res.table["pval"])))
         assert bool(np.all(np.isfinite(res.table["padj"])))
         assert float(res.table["pval"].iloc[0]) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial Mathematical, Statistical & SSCM-View Audit Suite
+# ---------------------------------------------------------------------------
+
+
+def test_log2fc_scale_slope_and_sign_symmetry_across_all_methods() -> None:
+    """Verify `log2fc` has unit slope (~1.0 in log2 units, not ln) and exact sign flip across all methods."""
+    rng = np.random.default_rng(501)
+    N, D, G = 1200, 16, 200
+    donor_id = np.repeat(np.arange(D, dtype=np.int32), N // D)
+    cond_bin = (donor_id % 2).astype(np.int32)
+    lib = rng.lognormal(0.0, 0.2, size=N)
+
+    # Planted log2FCs in {-2, -1, 0, +1, +2} across first 20 genes + 180 background genes
+    planted_lfc = np.tile(np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float64), 4)
+    true_lfc = np.zeros(G, dtype=np.float64)
+    true_lfc[:20] = planted_lfc
+    # Compensate background genes slightly so expected library size is identical in ctrl and stim
+    mean_mult_stim = float(np.mean(2.0 ** planted_lfc))
+    bg_stim_mult = (float(G) - 20.0 * mean_mult_stim) / float(G - 20)
+
+    u_d = rng.normal(0.0, 0.2, size=(D, G))
+    eta = np.log(1.5) + cond_bin[:, None] * (true_lfc[None, :] * np.log(2.0)) + u_d[donor_id]
+    eta[:, 20:] += cond_bin[:, None] * np.log(bg_stim_mult)
+    counts = rng.poisson(lib[:, None] * np.exp(eta) * rng.gamma(5.0, 0.2, size=(N, G))).astype(np.int32)
+    counts[:, -1] = np.maximum(counts[:, -1], 1)
+    X_sscm = _make_sscm_counts(counts)
+
+    obs = pd.DataFrame({
+        "donor": [f"D{d:02d}" for d in donor_id],
+        "condition": np.where(cond_bin == 1, "stim", "ctrl"),
+        "cond_num": cond_bin.astype(np.float64),
+    })
+
+    for fn in (nebula_ln, nebula_hl, nb_glmm_laplace):
+        r_fwd = fn(X_sscm, obs, group="donor", contrast=("condition", "stim", "ctrl"), n_threads=4)
+        r_rev = fn(X_sscm, obs, group="donor", contrast=("condition", "ctrl", "stim"), n_threads=4)
+        r_num = fn(X_sscm, obs, group="donor", contrast="cond_num", n_threads=4)
+        slope = float(np.polyfit(planted_lfc, r_fwd.table["log2fc"].iloc[:20], 1)[0])
+        assert 0.90 <= slope <= 1.10, f"{fn.__name__} log2fc slope={slope:.4f}"
+        assert np.allclose(r_fwd.table["log2fc"], -r_rev.table["log2fc"], atol=1e-5)
+        assert np.allclose(r_fwd.table["log2fc"], r_num.table["log2fc"], atol=1e-10)
+
+    # Verify MAST Hurdle log2fc across both sparse (rate=0.2) and moderate (rate=1.8) expression regimes
+    for base_rate in (0.20, 1.80):
+        eta_m = np.log(base_rate) + cond_bin[:, None] * (true_lfc[None, :] * np.log(2.0))
+        eta_m[:, 20:] += cond_bin[:, None] * np.log(bg_stim_mult)
+        c_m = rng.poisson(lib[:, None] * np.exp(eta_m)).astype(np.int32)
+        c_m[:, -1] = np.maximum(c_m[:, -1], 1)
+        Xm = _make_sscm_counts(c_m)
+        rm_fwd = mast_hurdle(Xm, obs, contrast=("condition", "stim", "ctrl"), include_cdr=False, n_threads=4)
+        rm_rev = mast_hurdle(Xm, obs, contrast=("condition", "ctrl", "stim"), include_cdr=False, n_threads=4)
+        slope_m = float(np.polyfit(planted_lfc, rm_fwd.table["log2fc"].iloc[:20], 1)[0])
+        assert 0.88 <= slope_m <= 1.12, f"mast_hurdle (rate={base_rate}) slope={slope_m:.4f}"
+        assert np.allclose(rm_fwd.table["log2fc"], -rm_rev.table["log2fc"], atol=1e-2)
+
+    # Verify tradeSeq start_vs_end_test(0, 1) log2fc slope on monotone trajectory
+    t = np.linspace(0.0, 1.0, N)
+    eta_t = np.zeros((N, G), dtype=np.float64)
+    for k in range(10):
+        lfc_val = planted_lfc[k]
+        # Exact sum-preserving pair: exp(a(t)) + exp(b(t)) == 2 * 2.0 everywhere? Use log-linear on 20 genes + 180 flat!
+        eta_t[:, 2 * k] = np.log(2.0) + lfc_val * np.log(2.0) * (t - 0.5)
+        eta_t[:, 2 * k + 1] = np.log(2.0) - lfc_val * np.log(2.0) * (t - 0.5)
+    eta_t[:, 20:] = np.log(2.0)
+    Xt = _make_sscm_counts(rng.poisson(lib[:, None] * np.exp(eta_t)).astype(np.int32))
+    sve = tradeseq_gam(Xt, t, n_knots=6, penalty_lambda=0.1, n_threads=4).start_vs_end_test(t_start=0.0, t_end=1.0)
+    expected_pair_lfc = np.empty(20, dtype=np.float64)
+    expected_pair_lfc[0::2] = planted_lfc[:10]
+    expected_pair_lfc[1::2] = -planted_lfc[:10]
+    slope_ts = float(np.polyfit(expected_pair_lfc, sve.table["log2fc"].iloc[:20], 1)[0])
+    assert 0.90 <= slope_ts <= 1.10, f"tradeseq start_vs_end log2fc slope={slope_ts:.4f}"
+
+
+def test_library_size_3x_confounding_absorbed_by_offset() -> None:
+    """Verify 3x sequencing-depth difference under a pure biological null yields log2fc ~ 0 and 0 FDR discoveries."""
+    rng = np.random.default_rng(502)
+    N, G, D = 1120, 200, 16
+    donor_id = np.repeat(np.arange(D, dtype=np.int32), N // D)
+    cond_bin = (donor_id % 2).astype(np.int32)
+    depth = np.where(cond_bin == 1, 3.0, 1.0) * rng.lognormal(0.0, 0.2, size=N)
+    u_d = rng.normal(0.0, 0.5, size=(D, G))
+    base_rate = rng.uniform(0.25, 3.0, size=G)
+    counts = rng.poisson(
+        depth[:, None] * base_rate[None, :] * np.exp(u_d[donor_id]) * rng.gamma(3.0, 1.0 / 3.0, size=(N, G))
+    ).astype(np.int32)
+    counts[:, -1] = np.maximum(counts[:, -1], 1)
+    X_sscm = _make_sscm_counts(counts)
+    obs = pd.DataFrame({
+        "donor": [f"D{d:02d}" for d in donor_id],
+        "condition": np.where(cond_bin == 1, "stim", "ctrl"),
+    })
+
+    for fn in (nebula_ln, nebula_hl, nb_glmm_laplace):
+        res = fn(X_sscm, obs, group="donor", contrast=("condition", "stim", "ctrl"), n_threads=4)
+        assert abs(float(res.table["log2fc"].mean())) < 0.06, f"{fn.__name__} depth bias in log2fc"
+        assert float((res.table["pval"] < 0.05).mean()) <= 0.08
+        assert int((res.table["padj"] <= 0.05).sum()) == 0
+
+    # Trajectory GAM & PseudotimeDE under 3x pseudotime-correlated sequencing depth (pure flat biology!)
+    t = np.linspace(0.0, 1.0, N)
+    depth_t = (1.0 + 2.0 * t) * rng.lognormal(0.0, 0.2, size=N)
+    counts_t = rng.poisson(
+        depth_t[:, None] * base_rate[None, :] * rng.gamma(3.0, 1.0 / 3.0, size=(N, G))
+    ).astype(np.int32)
+    counts_t[:, -1] = np.maximum(counts_t[:, -1], 1)
+    Xt = _make_sscm_counts(counts_t)
+
+    gam = tradeseq_gam(Xt, t, n_knots=6, n_threads=4)
+    for tr_res in (gam.association_test(), gam.start_vs_end_test()):
+        assert abs(float(tr_res.table["log2fc"].mean())) < 0.06
+        assert float((tr_res.table["pval"] < 0.05).mean()) <= 0.08
+        assert int((tr_res.table["padj"] <= 0.05).sum()) == 0
+
+    pt_res = pseudotime_de(Xt, t, n_subsamples=80, n_knots=6, seed=42, n_threads=4)
+    assert abs(float(pt_res.table["log2fc"].mean())) < 0.05
+    assert float((pt_res.table["pval"] < 0.05).mean()) <= 0.085
+    assert int((pt_res.table["padj"] <= 0.05).sum()) == 0
+
+
+def test_lut64_high_count_fallback_continuity_and_accuracy() -> None:
+    """Verify `< 64` digamma/trigamma LUT smoothly matches `>= 64` fallback (`64, 65, 500, 5000`) to `< 1e-10`."""
+    c_mod = load_or_build_c_module("_c_glm_gam", "c_glm_gam.c")
+    rng = np.random.default_rng(503)
+    N = 120
+    s_cell = np.ones(N, dtype=np.float64)
+
+    # 1. Exact dispersion MLE comparison across boundary counts [62, 63, 64, 65, 500, 5000]
+    cols = []
+    expected_alphas = []
+    for base_c in (62, 63, 64, 65, 500, 5000):
+        y = np.round(base_c * rng.gamma(4.0, 0.25, size=N)).astype(np.int32)
+        y[:4] = [62, 63, 64, max(base_c, 65)]
+        cols.append(y)
+        mu = float(y.mean())
+        yf = y.astype(np.float64)
+
+        def nb_phi_score(log_phi: float, _yf: np.ndarray = yf, _mu: float = mu) -> float:
+            phi = float(np.exp(log_phi))
+            return float(
+                np.sum(
+                    sc.digamma(_yf + phi)
+                    - sc.digamma(phi)
+                    - np.log1p(_mu / phi)
+                    + (_mu - _yf) / (phi + _mu)
+                )
+            )
+
+        root_lphi = opt.brentq(nb_phi_score, np.log(0.02), np.log(500.0), xtol=1e-14, rtol=1e-14)
+        expected_alphas.append(1.0 / float(np.exp(root_lphi)))
+
+    mat_high = np.column_stack(cols)
+    csc = sp.csc_matrix(mat_high)
+    r_null = mat_high.mean(axis=0).astype(np.float64)
+    al_out = np.zeros(len(cols), dtype=np.float64)
+    c_mod.null_nb_dispersion_slab(
+        s_cell,
+        r_null,
+        np.ascontiguousarray(csc.indptr, dtype=np.int64),
+        np.ascontiguousarray(csc.indices, dtype=np.int32),
+        np.ascontiguousarray(csc.data, dtype=np.int32),
+        al_out,
+        1,
+    )
+    assert np.allclose(al_out, np.asarray(expected_alphas), rtol=1e-10, atol=1e-10)
+
+    # 2. Verify end-to-end NB-GLMM & GAM stability with counts >= 5000
+    X_high = _make_sscm_counts(mat_high)
+    obs = pd.DataFrame({
+        "donor": np.repeat(np.arange(6), N // 6),
+        "condition": np.tile(["ctrl", "stim"], N // 2),
+    })
+    for fn in (nebula_ln, nebula_hl, nb_glmm_laplace):
+        r_h = fn(X_high, obs, group="donor", contrast=("condition", "stim", "ctrl"), n_threads=2)
+        assert bool(np.all(np.isfinite(r_h.table["pval"])))
+        assert bool(np.all(np.isfinite(r_h.table["alpha_nb"])))
+
+
+def test_nb_glmm_imbalanced_donors_and_scipy_laplace_hessian_oracle() -> None:
+    """Verify `nb_glmm_laplace` matches a SciPy Laplace oracle gene-by-gene and all 3 NB-GLMMs stay calibrated at sigma^2=0.8."""
+    rng = np.random.default_rng(504)
+    donor_sizes = [5, 5, 20, 20, 80, 80, 300, 300] * 2
+    donor_id = np.concatenate([np.full(sz, d, dtype=np.int32) for d, sz in enumerate(donor_sizes)])
+    N, D = len(donor_id), len(donor_sizes)
+    donor_cond = np.array([0, 1] * (D // 2), dtype=np.int32)
+    cell_cond = donor_cond[donor_id]
+    lib = rng.lognormal(0.0, 0.3, size=N)
+
+    G = 160
+    true_beta = np.zeros(G, dtype=np.float64)
+    true_beta[:8] = np.tile([1.3, -1.3], 4)
+    u_d = rng.normal(0.0, np.sqrt(0.80), size=(D, G))
+    counts = rng.poisson(
+        lib[:, None] * np.exp(-0.4 + cell_cond[:, None] * true_beta[None, :] + u_d[donor_id])
+        * rng.gamma(1.0 / 0.35, 0.35, size=(N, G))
+    ).astype(np.int32)
+    counts[:, -1] = np.maximum(counts[:, -1], 1)
+    X_sscm = _make_sscm_counts(counts)
+    obs = pd.DataFrame({
+        "donor": [f"D{d:02d}" for d in donor_id],
+        "condition": np.where(cell_cond == 1, "stim", "ctrl"),
+    })
+
+    res_ln = nebula_ln(X_sscm, obs, group="donor", contrast=("condition", "stim", "ctrl"), n_threads=4)
+    res_hl = nebula_hl(
+        X_sscm, obs, group="donor", contrast=("condition", "stim", "ctrl"), kappa_hl_threshold=float("inf"), n_threads=4
+    )
+    res_lap = nb_glmm_laplace(X_sscm, obs, group="donor", contrast=("condition", "stim", "ctrl"), n_threads=4)
+
+    # Check null calibration and non-exploding random-effect variance on genes 8..159 (true sigma^2 = 0.80)
+    for name, res in (("nebula_ln", res_ln), ("nebula_hl", res_hl), ("nb_glmm_laplace", res_lap)):
+        fpr = float((res.table["pval"].iloc[8:] < 0.05).mean())
+        med_s2 = float(np.median(res.table["sigma2_re"].iloc[8:]))
+        assert fpr <= 0.085, f"{name} imbalanced null FPR={fpr:.3f}"
+        assert 0.50 <= med_s2 <= 1.25, f"{name} unexpected median sigma2_re={med_s2:.3f} (true=0.80)"
+
+    # Gene-by-gene comparison of nb_glmm_laplace against independent SciPy Laplace + numerical Hessian oracle
+    Z = res_lap.extra["design_matrix"]
+    raw_lib = counts.sum(axis=1).astype(np.float64)
+    s_off = raw_lib / raw_lib.mean()
+
+    for g in range(6):
+        y = counts[:, g].astype(np.float64)
+        tau2_g = float(res_lap.table["sigma2_re"].iloc[g])
+        phi_g = 1.0 / float(res_lap.table["alpha_nb"].iloc[g])
+
+        def neg_laplace_ll_beta(b: np.ndarray, _y: np.ndarray = y, _t2: float = tau2_g, _phi: float = phi_g) -> float:
+            mu0 = s_off * np.exp(Z @ b)
+            tot = 0.0
+            for d in range(D):
+                m = donor_id == d
+                yd, m0d = _y[m], mu0[m]
+
+                def nh(u: float, _yd: np.ndarray = yd, _m0d: np.ndarray = m0d) -> float:
+                    mt = _m0d * np.exp(u)
+                    return -float(
+                        np.sum(
+                            sc.gammaln(_yd + _phi)
+                            - sc.gammaln(_phi)
+                            - sc.gammaln(_yd + 1.0)
+                            + _phi * np.log(_phi / (_phi + mt))
+                            + _yd * np.log(np.maximum(mt, 1e-15) / (_phi + mt))
+                        )
+                        - 0.5 * (u * u) / _t2
+                    )
+
+                ru = opt.minimize_scalar(nh, bounds=(-10.0, 10.0), method="bounded", options={"xatol": 1e-11})
+                mt = m0d * np.exp(ru.x)
+                huu = float(np.sum(_phi * mt * (_phi + yd) / ((_phi + mt) ** 2))) + 1.0 / _t2
+                tot += -float(ru.fun) - 0.5 * np.log(_t2) - 0.5 * np.log(huu)
+            return -tot
+
+        opt_b = opt.minimize(neg_laplace_ll_beta, res_lap.extra["beta_full"][g], method="BFGS")
+        eps = 1e-4
+        H_num = np.zeros((2, 2), dtype=np.float64)
+        for j in range(2):
+            for k in range(2):
+                ej = np.zeros(2); ej[j] = eps
+                ek = np.zeros(2); ek[k] = eps
+                H_num[j, k] = (
+                    neg_laplace_ll_beta(opt_b.x + ej + ek)
+                    - neg_laplace_ll_beta(opt_b.x + ej - ek)
+                    - neg_laplace_ll_beta(opt_b.x - ej + ek)
+                    + neg_laplace_ll_beta(opt_b.x - ej - ek)
+                ) / (4.0 * eps * eps)
+        se_oracle = float(np.sqrt(np.linalg.inv(H_num)[1, 1]))
+
+        # Compute both exact dense Schur-complement SE (lme4::glmer vcov) and numerical Laplace Hessian SE
+        mu0_hat = s_off * np.exp(Z @ opt_b.x)
+        H_schur = 1e-6 * np.eye(2, dtype=np.float64)
+        for d in range(D):
+            m = donor_id == d
+            yd, m0d, Zd = y[m], mu0_hat[m], Z[m]
+            ru = opt.minimize_scalar(
+                lambda u, _yd=yd, _m0d=m0d: -float(
+                    np.sum(
+                        sc.gammaln(_yd + phi_g)
+                        - sc.gammaln(phi_g)
+                        - sc.gammaln(_yd + 1.0)
+                        + phi_g * np.log(phi_g / (phi_g + _m0d * np.exp(u)))
+                        + _yd * np.log(np.maximum(_m0d * np.exp(u), 1e-15) / (phi_g + _m0d * np.exp(u)))
+                    )
+                    - 0.5 * (u * u) / tau2_g
+                ),
+                bounds=(-10.0, 10.0),
+                method="bounded",
+                options={"xatol": 1e-11},
+            )
+            mt = m0d * np.exp(ru.x)
+            w_obs = phi_g * mt * (phi_g + yd) / ((phi_g + mt) ** 2)
+            huu = float(np.sum(w_obs)) + 1.0 / tau2_g
+            cd = Zd.T @ w_obs
+            H_schur += (Zd.T * w_obs[None, :]) @ Zd - (1.0 / huu) * np.outer(cd, cd)
+        se_schur_oracle = float(np.sqrt(np.linalg.inv(H_schur)[1, 1]))
+
+        assert abs(res_lap.table["log2fc"].iloc[g] - opt_b.x[1] / np.log(2.0)) < 5e-4
+        assert abs(float(res_lap.table["se"].iloc[g]) - se_schur_oracle) < 5e-4
+        assert np.isclose(res_lap.table["se"].iloc[g], se_oracle, rtol=0.12)
+        assert float(res_lap.table["se"].iloc[g]) >= 0.98 * se_oracle
+
+
+def test_mast_hurdle_matches_statsmodels_glm_mixedlm_and_nnz_equal_n() -> None:
+    """Cross-check MAST Part 1 vs `statsmodels.GLM(Binomial)`, Part 2 RE vs `MixedLM(reml=True)`, and `nnz == N` DOF."""
+    rng = np.random.default_rng(505)
+    N, G, D = 240, 24, 8
+    donor_id = np.repeat(np.arange(D, dtype=np.int32), N // D)
+    cond = (donor_id % 2).astype(np.int32)
+    u_cont = rng.normal(0.0, 0.5, size=(D, G))
+
+    # Background genes with strong interior donor random effects so MixedLM has strictly positive REML variance
+    detected = rng.binomial(1, 0.65, size=(N, G))
+    pos_counts = np.maximum(rng.poisson(np.exp(2.0 + u_cont[donor_id])), 1)
+    counts = (detected * pos_counts).astype(np.int32)
+
+    # Gene 0 & Gene 1: 100% expressed housekeeping pair (nnz == N) with balanced 2x up / 0.5x down shift!
+    counts[:, 0] = np.where(cond == 1, rng.poisson(40, size=N) + 10, rng.poisson(20, size=N) + 5)
+    counts[:, 1] = np.where(cond == 1, rng.poisson(20, size=N) + 5, rng.poisson(40, size=N) + 10)
+    # Gene 2: only 2 positive cells (m_g == 2 <= p -> only discrete Part 1 is estimable, df_hurdle == 1)
+    counts[:, 2] = 0
+    counts[0, 2] = 3
+    counts[N - 1, 2] = 4
+    # Gene 3: 0 positive cells (nnz == 0 -> neither part estimable, df_hurdle == 0, pval == 1.0)
+    counts[:, 3] = 0
+
+    X_sscm = _make_sscm_counts(counts)
+    obs = pd.DataFrame({
+        "donor": [f"D{d:02d}" for d in donor_id],
+        "condition": np.where(cond == 1, "stim", "ctrl"),
+    })
+
+    # 1. Cross-check Part 1 (`prior_scale=1e6` -> unpenalized Binomial GLM) against statsmodels.api.GLM
+    res_glm = mast_hurdle(
+        X_sscm, obs, contrast=("condition", "stim", "ctrl"), prior_scale=1e6, eb_shrinkage=False, n_threads=2
+    )
+    Z = res_glm.extra["design_matrix"]
+    for g in range(4, 9):
+        y_bin = (counts[:, g] > 0).astype(np.float64)
+        sm_fit = sm.GLM(y_bin, Z, family=sm.families.Binomial()).fit()
+        assert np.allclose(res_glm.extra["gamma_full"][g], sm_fit.params, atol=1e-7)
+        assert np.allclose(res_glm.extra["se_discrete_full"][g], sm_fit.bse, atol=1e-6)
+
+    # 2. Cross-check Hurdle degrees of freedom and 100% expressed housekeeping gene (`nnz == N`)!
+    df_h = res_glm.extra["df_hurdle"]
+    assert int(df_h[0]) == 1 and int(df_h[1]) == 1  # nnz == N -> discrete degenerate, continuous active (df=1)!
+    assert int(df_h[2]) == 1                         # nnz == 2 -> only discrete active (df=1)!
+    assert int(df_h[3]) == 0                         # nnz == 0 -> neither active (df=0)!
+    assert bool(np.all(df_h[4:] == 2))               # both parts active (df=2)!
+
+    assert float(res_glm.table["pval_discrete"].iloc[0]) == 1.0
+    assert float(res_glm.table["pval"].iloc[0]) == pytest.approx(float(res_glm.table["pval_continuous"].iloc[0]), rel=1e-12)
+    assert float(res_glm.table["pval"].iloc[0]) < 1e-20
+    assert 0.80 <= float(res_glm.table["log2fc"].iloc[0]) <= 1.20
+    assert -1.20 <= float(res_glm.table["log2fc"].iloc[1]) <= -0.80
+    assert float(res_glm.table["pval"].iloc[2]) == pytest.approx(float(res_glm.table["pval_discrete"].iloc[2]), rel=1e-12)
+    assert float(res_glm.table["pval"].iloc[3]) == 1.0
+
+    # 3. Cross-check Part 2 (`random_effect="donor"`, `eb_shrinkage=False`) against statsmodels MixedLM(reml=True)
+    res_re = mast_hurdle(
+        X_sscm, obs, contrast=("condition", "stim", "ctrl"), random_effect="donor", eb_shrinkage=False, n_threads=2
+    )
+    import warnings
+
+    lib = counts.sum(axis=1).astype(np.float64)
+    Y_norm = np.log1p(counts * (1e4 / lib[:, None]))
+    for g in range(4, 9):
+        if res_re.extra["rho_reml"][g] <= 1e-3:
+            continue
+        pos = counts[:, g] > 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            md_fit = MixedLM(Y_norm[pos, g], Z[pos], groups=obs["donor"].to_numpy()[pos]).fit(reml=True, method="lbfgs")
+        assert np.allclose(res_re.extra["beta_full"][g], md_fit.fe_params, atol=1e-5)
+        assert abs(float(res_re.extra["se_continuous"][g]) - float(md_fit.bse_fe[1])) < 1e-4
+        assert abs(float(res_re.extra["reml_loglik"][g]) - float(md_fit.llf)) < 1e-6
+
+
+def test_tradeseq_lineage_specific_nans_and_zero_weight_exclusion() -> None:
+    """Verify `tradeseq_gam` handles lineage-specific NaNs cleanly and excludes unassigned all-NaN / zero-weight cells."""
+    rng = np.random.default_rng(506)
+    N, G = 560, 60
+    t = rng.uniform(0.0, 1.0, size=N)
+
+    # 180 shared progenitor, 140 pure Lineage 0 (pt[:,1]=NaN), 140 pure Lineage 1 (pt[:,0]=NaN), 100 unassigned (both NaN)
+    pt = np.full((N, 2), np.nan, dtype=np.float64)
+    pt[:180, 0] = 0.3 * t[:180]
+    pt[:180, 1] = 0.3 * t[:180]
+    pt[180:320, 0] = 0.3 + 0.7 * t[180:320]
+    pt[320:460, 1] = 0.3 + 0.7 * t[320:460]
+
+    # Genes 0..9: diverge strictly between Lineage 0 and Lineage 1; Genes 10..59: flat on trajectory,
+    # even though off-trajectory cells (460..559) have huge differential counts!
+    rates = np.full((N, G), 2.0, dtype=np.float64)
+    prog0 = (pt[180:320, 0] - 0.3) / 0.7
+    prog1 = (pt[320:460, 1] - 0.3) / 0.7
+    for g in range(10):
+        sgn = 1.0 if (g % 2 == 0) else -1.0
+        rates[180:320, g] = 2.0 * np.exp(sgn * 1.3 * prog0)
+        rates[320:460, g] = 2.0 * np.exp(-sgn * 1.3 * prog1)
+
+    # Contaminate unassigned all-NaN cells (460..559) with balanced extreme shifts on flat genes 10..39
+    rates[460:, 10:25] = 3.8
+    rates[460:, 25:40] = 0.2
+
+    counts = rng.poisson(rates).astype(np.int32)
+    counts[:, -1] = np.maximum(counts[:, -1], 1)
+    X_sscm = _make_sscm_counts(counts)
+
+    gam = tradeseq_gam(X_sscm, pt, n_knots=6, penalty_lambda=0.5, n_threads=4)
+    de_end = gam.diff_end_test()
+    de_assoc = gam.association_test()
+
+    assert int((de_end.table["padj"].iloc[:10] <= 0.05).sum()) >= 8
+    assert int((de_end.table["padj"].iloc[10:] <= 0.05).sum()) == 0
+    assert int((de_assoc.table["padj"].iloc[10:] <= 0.05).sum()) <= 1
+
+
+def test_pseudotime_de_ks_uniform_null_calibration_and_nan_cells() -> None:
+    """Verify `pseudotime_de` p-value uniformity (KS test + alpha=0.05 in [0.01, 0.09]) across 200 pure-null genes."""
+    rng = np.random.default_rng(507)
+    N, G = 800, 200
+    t = rng.uniform(0.0, 1.0, size=N)
+    lib = rng.lognormal(0.0, 0.3, size=N)
+    base_rate = rng.uniform(0.25, 2.5, size=G)
+    counts = rng.poisson(lib[:, None] * base_rate[None, :] * rng.gamma(3.0, 1.0 / 3.0, size=(N, G))).astype(np.int32)
+    counts[:, -1] = np.maximum(counts[:, -1], 1)
+    X_sscm = _make_sscm_counts(counts)
+
+    res = pseudotime_de(X_sscm, t, n_subsamples=100, n_knots=6, seed=21, n_threads=4)
+    pvals = res.table["pval"].to_numpy()
+    fpr = float(np.mean(pvals < 0.05))
+    ks = st.kstest(pvals, "uniform")
+    assert 0.01 <= fpr <= 0.09, f"pseudotime_de empirical Type-I error={fpr:.4f} outside [0.01, 0.09]"
+    assert ks.pvalue > 0.05, f"pseudotime_de null p-values failed KS uniformity test: p={ks.pvalue:.4f}"
+
+    # Also verify graceful handling when some cells have NaN pseudotime
+    t_with_nan = t.copy()
+    t_with_nan[:50] = np.nan
+    res_nan = pseudotime_de(X_sscm, t_with_nan, n_subsamples=30, n_knots=5, seed=21, n_threads=2)
+    assert bool(np.all(np.isfinite(res_nan.table["pval"])))
+
+
+def test_noncontiguous_multitile_permuted_and_transposed_sscm_views() -> None:
+    """Verify exact (`atol=1e-6`) agreement on permuted/strided multi-tile SSCM views, `.T`, lazy views, and AnnData."""
+    rng = np.random.default_rng(508)
+    N_full, G_full, D = 480, 620, 8  # Spans >4 SSCM column tiles (`max_tile_cols=128`) & >1 C col slab (`512`)!
+    counts = rng.poisson(0.85, size=(N_full, G_full)).astype(np.int32)
+    counts[:, -1] = 2
+
+    csr_full = sp.csr_matrix(counts)
+    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32, max_tile_cols=128, tile_rows=64)
+    X_full_from_T = sscm.SSCMMatrix(sp.csr_matrix(counts.T), dtype=np.int32, max_tile_cols=128, tile_rows=64).T
+
+    # Non-contiguous permuted rows + permuted/strided columns across multiple SSCM tiles
+    row_idx = rng.permutation(N_full)[:280]
+    col_idx = np.concatenate([rng.permutation(G_full)[:110], np.arange(520, 610, 3)])
+
+    X_fresh = sscm.SSCMMatrix(sp.csr_matrix(counts[row_idx][:, col_idx]), dtype=np.int32)
+    X_view = X_full[row_idx, :][:, col_idx]
+    X_view_T = X_full_from_T[row_idx, :][:, col_idx]
+    X_lazy_view = np.log1p(X_view.astype(np.float64) * 5.0)
+
+    n_sub = len(row_idx)
+    donor = np.tile(np.arange(D), n_sub // D)
+    obs = pd.DataFrame(
+        {
+            "donor": [f"D{d:02d}" for d in donor],
+            "condition": np.where(donor % 2 == 1, "stim", "ctrl"),
+            "cov_num": rng.standard_normal(n_sub),
+        },
+        index=[f"cell_{i}" for i in range(n_sub)],
+    )
+    pt = rng.uniform(0.0, 1.0, size=n_sub)
+
+    adata_lazy_only = ad.AnnData(X=X_lazy_view, obs=obs.copy())
+    adata_counts_layer = ad.AnnData(X=X_lazy_view, obs=obs.copy(), layers={"counts": X_view_T})
+
+    runners = [
+        ("nebula_ln", lambda M: nebula_ln(M, obs, group="donor", contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], n_threads=4)),
+        ("nebula_hl", lambda M: nebula_hl(M, obs, group="donor", contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], n_threads=4)),
+        ("nb_glmm_laplace", lambda M: nb_glmm_laplace(M, obs, group="donor", contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], n_threads=4)),
+        ("mast_fe", lambda M: mast_hurdle(M, obs, contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], n_threads=4)),
+        ("mast_re", lambda M: mast_hurdle(M, obs, contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], random_effect="donor", n_threads=4)),
+        ("tradeseq", lambda M: tradeseq_gam(M, pt, n_knots=5, n_threads=4).association_test()),
+        ("pseudotime_de", lambda M: pseudotime_de(M, pt, n_subsamples=20, seed=13, n_threads=4)),
+    ]
+
+    for name, run_fn in runners:
+        ref = run_fn(X_fresh)
+        for cand in (X_view, X_view_T, X_lazy_view):
+            got = run_fn(cand)
+            assert np.allclose(ref.table["log2fc"], got.table["log2fc"], atol=1e-6), f"{name} log2fc view mismatch"
+            assert np.allclose(ref.table["stat"], got.table["stat"], atol=1e-6), f"{name} stat view mismatch"
+            assert np.allclose(ref.table["pval"], got.table["pval"], atol=1e-6), f"{name} pval view mismatch"
+
+    # Also verify AnnData backed solely by lazy `X` or transposed `layers['counts']`
+    ref_ln = nebula_ln(X_fresh, obs, group="donor", contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], n_threads=4)
+    for adata_cand in (adata_lazy_only, adata_counts_layer):
+        got_ln = nebula_ln(adata_cand, group="donor", contrast=("condition", "stim", "ctrl"), covariates=["cov_num"], n_threads=4)
+        assert np.allclose(ref_ln.table["stat"], got_ln.table["stat"], atol=1e-10)
+        assert np.allclose(ref_ln.table["pval"], got_ln.table["pval"], atol=1e-10)
+
+
+def test_degenerate_donors_after_slicing_and_mixed_covariates() -> None:
+    """Verify row-slicing leaving 0-cell and 1-cell Categorical donors + mixed categorical/numeric covariates."""
+    rng = np.random.default_rng(509)
+    N_orig, G = 200, 30
+    counts = rng.poisson(1.4, size=(N_orig, G)).astype(np.int32)
+    counts[:, 0] = 0                          # nnz = 0
+    counts[:, 1] = 0; counts[5, 1] = 1        # nnz = 1
+    counts[:, 2] = rng.poisson(20, size=N_orig) + 5  # nnz = N (100% dense)
+    counts[:, 3] = rng.poisson(600, size=N_orig)     # counts >= 500
+    X_full = _make_sscm_counts(counts)
+
+    donor_labels = (["D0"] * 50) + (["D1"] * 50) + (["D2"] * 50) + (["D3"] * 25) + (["D4"] * 25)
+    obs_full = pd.DataFrame({
+        "donor": pd.Categorical(donor_labels, categories=["D0", "D1", "D2", "D3", "D4"]),
+        "condition": pd.Categorical(
+            (["ctrl"] * 50) + (["stim"] * 50) + (["ctrl"] * 50) + (["stim"] * 25) + (["stim"] * 25),
+            categories=["ctrl", "stim"],
+        ),
+        "batch": pd.Categorical(
+            np.where(np.arange(N_orig) % 3 == 0, "B1", np.where(np.arange(N_orig) % 3 == 1, "B2", "B3")),
+            categories=["B1", "B2", "B3", "B_unused"],
+        ),
+        "mito_pct": rng.uniform(0.0, 0.15, size=N_orig),
+    })
+
+    # Row-slice so D4 has 0 cells and D3 has exactly 1 cell (`index 150`)!
+    keep_rows = np.concatenate([np.arange(0, 150, dtype=np.int64), np.array([150], dtype=np.int64)])
+    X_sub = X_full[keep_rows]
+    obs_sub = obs_full.iloc[keep_rows].reset_index(drop=True)
+
+    for fn in (nebula_ln, nebula_hl, nb_glmm_laplace):
+        res = fn(
+            X_sub,
+            obs_sub,
+            group="donor",
+            contrast=("condition", "stim", "ctrl"),
+            covariates=["batch", "mito_pct"],
+            n_threads=1,
+        )
+        res8 = fn(
+            X_sub,
+            obs_sub,
+            group="donor",
+            contrast=("condition", "stim", "ctrl"),
+            covariates=["batch", "mito_pct"],
+            n_threads=8,
+        )
+        assert res.extra["n_donors"] == 4  # D4 (0 cells) cleanly dropped; D3 (1 cell) retained!
+        assert bool(np.all(np.isfinite(res.table["pval"])))
+        assert np.allclose(res.table["stat"], res8.table["stat"], atol=1e-10)
+
+    for re_arg in (None, "donor"):
+        m1 = mast_hurdle(
+            X_sub,
+            obs_sub,
+            contrast=("condition", "stim", "ctrl"),
+            covariates=["batch", "mito_pct"],
+            random_effect=re_arg,
+            n_threads=1,
+        )
+        m8 = mast_hurdle(
+            X_sub,
+            obs_sub,
+            contrast=("condition", "stim", "ctrl"),
+            covariates=["batch", "mito_pct"],
+            random_effect=re_arg,
+            n_threads=8,
+        )
+        assert bool(np.all(np.isfinite(m1.table["pval"])))
+        assert np.allclose(m1.table["stat"], m8.table["stat"], atol=1e-10)
+

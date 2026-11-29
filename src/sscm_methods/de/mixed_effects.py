@@ -25,27 +25,53 @@ def _get_c_mod():
     return load_or_build_c_module("_c_glm_gam", "c_glm_gam.c")
 
 
-def _prepare_sscm_count_input(data: Any, *, layer: str | None = None) -> PreparedMatrix:
-    """Recover underlying raw integer `SSCMMatrix` view if a lazy transformed `SSCMMatrix` was supplied."""
-    if isinstance(data, sscm.SSCMMatrix) and not data.is_identity:
-        base = data._base_matrix()
+def _unwrap_raw_sscm(mat: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
+    """Recover underlying raw integer `SSCMMatrix` (`_T == False`, `is_identity == True`) from any SSCM view."""
+    if not mat.is_identity:
+        base = mat._base_matrix()
         raw_view = sscm.SSCMMatrix(base._store, dtype=np.int32)
-        if base._row_idx is not None:
+        if getattr(base, "_multi", None) is not None:
+            m = base._multi
+            base_ridx = np.empty(base._base_rows, dtype=np.int64)
+            for p_idx in range(m.n_pipes):
+                out_r = m.formula_out_rows[p_idx]
+                base_ridx[out_r] = m.formula_store_rows[p_idx]
+            raw_view = raw_view[base_ridx]
+        elif base._row_idx is not None:
             raw_view = raw_view[base._row_idx]
         if base._col_idx is not None:
             raw_view = raw_view[:, base._col_idx]
-        if data._T:
+        if mat._T:
             raw_view = raw_view.T
-        return prepare_matrix(raw_view)
-    if (
-        layer is None
-        and hasattr(data, "n_obs")
-        and hasattr(data, "layers")
-        and "counts" in data.layers
-        and isinstance(getattr(data, "X", None), sscm.SSCMMatrix)
-        and not data.X.is_identity
-    ):
-        return prepare_matrix(data, layer="counts")
+    else:
+        raw_view = mat
+
+    if raw_view._T:
+        # Re-orient transposed SSCM views so `group_reduce` and `sscm.linalg.pca` operate on un-transposed rows
+        raw_view = sscm.SSCMMatrix(raw_view.tocsr(), dtype=np.int32)
+    return raw_view
+
+
+def _prepare_sscm_count_input(data: Any, *, layer: str | None = None) -> PreparedMatrix:
+    """Recover underlying raw integer `SSCMMatrix` view (preserving `AnnData` metadata and re-orienting `.T`)."""
+    if isinstance(data, sscm.SSCMMatrix):
+        return prepare_matrix(_unwrap_raw_sscm(data))
+
+    if hasattr(data, "n_obs") and hasattr(data, "n_vars") and hasattr(data, "obs"):
+        if layer is not None:
+            raw_obj = data.layers[layer]
+        elif "counts" in getattr(data, "layers", {}) and isinstance(data.layers["counts"], sscm.SSCMMatrix):
+            raw_obj = data.layers["counts"]
+        else:
+            raw_obj = data.X
+
+        if isinstance(raw_obj, sscm.SSCMMatrix) and (not raw_obj.is_identity or raw_obj._T):
+            pm = prepare_matrix(_unwrap_raw_sscm(raw_obj))
+            pm.obs = data.obs
+            pm.obs_names = np.asarray(data.obs_names)
+            pm.var_names = np.asarray(data.var_names)
+            return pm
+
     return prepare_matrix(data, layer=layer)
 
 
@@ -69,11 +95,15 @@ def _encode_covariate_columns(obs_df: pd.DataFrame, covariates: Sequence[str] | 
         s = obs_df[cov]
         if isinstance(s.dtype, pd.CategoricalDtype) or s.dtype == object or pd.api.types.is_string_dtype(s) or s.dtype == bool:
             codes, uniques = pd.factorize(s, sort=True)
+            if (codes < 0).any():
+                raise ValueError(f"Missing/NaN values are not allowed in categorical covariate {cov!r}")
             for k in range(1, len(uniques)):
                 v = (codes == k).astype(np.float64)
                 cols.append(v - v.mean() if center_numeric else v)
         else:
             v = np.asarray(s, dtype=np.float64)
+            if not np.all(np.isfinite(v)):
+                raise ValueError(f"Non-finite/NaN values are not allowed in numeric covariate {cov!r}")
             cols.append(v - v.mean() if center_numeric else v)
     return cols
 
@@ -94,6 +124,8 @@ def _build_design_and_contrast(
         Z_in = np.asarray(design_or_obs, dtype=np.float64)
         if Z_in.shape[0] != N:
             raise ValueError(f"Design matrix rows {Z_in.shape[0]} != n_obs {N}")
+        if not np.all(np.isfinite(Z_in)):
+            raise ValueError("Design matrix must not contain NaN or Inf values")
         has_intercept = Z_in.shape[1] > 0 and np.allclose(Z_in[:, 0], 1.0)
         Z_base = Z_in if has_intercept else np.column_stack([np.ones(N, dtype=np.float64), Z_in])
         shift = 0 if has_intercept else 1
@@ -105,6 +137,8 @@ def _build_design_and_contrast(
             return np.ascontiguousarray(Z_base, dtype=np.float64), c_idx
 
         c_arr = np.asarray(contrast, dtype=np.float64).reshape(-1)
+        if not has_intercept and len(c_arr) == Z_in.shape[1]:
+            c_arr = np.concatenate([[0.0], c_arr])
         if len(c_arr) == Z_base.shape[1]:
             nz = np.flatnonzero(np.abs(c_arr) > 1e-12)
             if len(nz) == 1 and np.isclose(c_arr[nz[0]], 1.0):
@@ -128,6 +162,8 @@ def _build_design_and_contrast(
         col_name, lvl_test, lvl_ref = contrast
         if col_name not in obs_df.columns:
             raise KeyError(f"Contrast column {col_name!r} not found in obs")
+        if pd.isna(obs_df[col_name]).any():
+            raise ValueError(f"Missing/NaN values are not allowed in contrast column {col_name!r}")
         vals = np.asarray(obs_df[col_name])
         uniques = pd.unique(vals)
         if lvl_test not in uniques or lvl_ref not in uniques:
@@ -142,6 +178,8 @@ def _build_design_and_contrast(
         s = obs_df[contrast]
         if isinstance(s.dtype, pd.CategoricalDtype) or s.dtype == object or pd.api.types.is_string_dtype(s) or s.dtype == bool:
             codes, uniques = pd.factorize(s, sort=True)
+            if (codes < 0).any():
+                raise ValueError(f"Missing/NaN values are not allowed in categorical contrast {contrast!r}")
             if len(uniques) < 2:
                 raise ValueError(f"Categorical contrast {contrast!r} must have at least 2 levels")
             cols.append((codes == 1).astype(np.float64))
@@ -149,11 +187,15 @@ def _build_design_and_contrast(
                 cols.append((codes == k).astype(np.float64))
         else:
             v = np.asarray(s, dtype=np.float64)
+            if not np.all(np.isfinite(v)):
+                raise ValueError(f"Non-finite/NaN values are not allowed in numeric contrast {contrast!r}")
             cols.append(v)
     else:
         v = np.asarray(contrast, dtype=np.float64).reshape(-1)
         if len(v) != N:
             raise ValueError(f"1D contrast array length {len(v)} != n_obs {N}")
+        if not np.all(np.isfinite(v)):
+            raise ValueError("1D contrast array must not contain NaN or Inf values")
         cols.append(v)
 
     if covariates:
@@ -203,13 +245,15 @@ def _fit_nb_glmm_common(
         N, G = pm.n_obs, pm.n_vars
         Z, c_col = _build_design_and_contrast(pm, design_or_obs, contrast, covariates, center_covariates=True)
         p = Z.shape[1]
+        if p > 64:
+            raise ValueError(f"Design matrix has {p} columns (maximum supported is 64)")
         donor_codes, D = _resolve_donor_codes(pm, design_or_obs, group)
         if D < 2:
             raise ValueError(f"{method_name} requires at least 2 donors/subjects, got D={D}")
 
         # Size factors normalized to mean 1.0 (matching NEBULA's CPS scaling)
         mean_lib = float(np.mean(pm.lib_sizes))
-        s_off = np.where(pm.lib_sizes > 0.0, pm.lib_sizes / max(mean_lib, 1.0), 1.0)
+        s_off = np.where(pm.lib_sizes > 0.0, pm.lib_sizes / max(mean_lib, 1e-12), 1.0)
         s_off = np.ascontiguousarray(np.clip(s_off, 1e-4, 1e4), dtype=np.float64)
 
         # O(N log N) donor row ordering + O(1) zero-copy SSCMMatrix view
