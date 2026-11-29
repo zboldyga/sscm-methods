@@ -46,6 +46,32 @@ static void cblas_sgemm(
         }
     }
 }
+
+static void cblas_dgemm(
+    enum CBLAS_ORDER order, enum CBLAS_TRANSPOSE transA, enum CBLAS_TRANSPOSE transB,
+    int M, int N, int K, double alpha, const double *A, int lda,
+    const double *B, int ldb, double beta, double *C, int ldc
+) {
+    (void)order;
+    for (int i = 0; i < M; i++) {
+        for (int j = 0; j < N; j++) {
+            C[i * ldc + j] = (beta == 0.0) ? 0.0 : beta * C[i * ldc + j];
+        }
+    }
+    for (int i = 0; i < M; i++) {
+        for (int k = 0; k < K; k++) {
+            double a_ik = (transA == CblasNoTrans) ? A[i * lda + k] : A[k * lda + i];
+            a_ik *= alpha;
+            if (transB == CblasNoTrans) {
+                const double *b_row = B + k * ldb;
+                double *c_row = C + i * ldc;
+                for (int j = 0; j < N; j++) c_row[j] += a_ik * b_row[j];
+            } else {
+                for (int j = 0; j < N; j++) C[i * ldc + j] += a_ik * B[j * ldb + k];
+            }
+        }
+    }
+}
 #endif
 
 /* =========================================================================================
@@ -184,7 +210,7 @@ static double sm_skewnorm_lower_neg(double u_abs, double alpha) {
     };
     if (u_abs > 38.0) return 0.0;
     double a_pos = (alpha > 0.0) ? alpha : 0.0;
-    double span = 11.0 / sqrt(1.0 + a_pos * a_pos);
+    double span = 11.0 / sqrt(1.0 + a_pos * a_pos + 0.04 * u_abs * u_abs);
     if (span < 0.25) span = 0.25;
 
     /* Split [u_abs, u_abs + span] + [u_abs + span, u_abs + 2.5*span] for extreme precision across all alpha */
@@ -210,6 +236,11 @@ static double sm_skewnorm_lower_neg(double u_abs, double alpha) {
     return p;
 }
 
+static inline double sm_skewnorm_cdf(double z, double xi, double omega, double alpha) {
+    double u = (z - xi) / omega;
+    return (u >= 0.0) ? (1.0 - sm_skewnorm_lower_neg(u, -alpha)) : sm_skewnorm_lower_neg(-u, alpha);
+}
+
 /* Two-sided Skew-Normal p-value: 2 * min(F_SN(z; xi, omega, alpha), 1 - F_SN(z; xi, omega, alpha)) */
 static double sm_skewnorm_pval(double z, double xi, double omega, double alpha) {
     if (!isfinite(z) || !isfinite(xi) || !(omega > 0.0) || !isfinite(alpha)) return 1.0;
@@ -231,37 +262,62 @@ static double sm_skewnorm_pval(double z, double xi, double omega, double alpha) 
     return p2;
 }
 
-/* Fit 3-parameter Skew-Normal (xi, omega, alpha) via Method-of-Moments + damped penalized MLE Newton */
+static inline double sm_tetragamma(double x) {
+    double res = 0.0;
+    while (x < 6.0) {
+        res -= 2.0 / (x * x * x);
+        x += 1.0;
+    }
+    double r = 1.0 / x;
+    double r2 = r * r;
+    res -= r2 * (1.0 + r + r2 * (0.5 - r2 * ((1.0 / 6.0) - r2 * (1.0 / 6.0))));
+    return res;
+}
+
+/* Fit 3-parameter Skew-Normal (xi, omega, alpha) via Method-of-Moments + damped penalized MLE Newton,
+ * enforcing Barry et al. (2024) |delta| < 0.995 validity and empirical goodness-of-fit checks.
+ */
 static int sm_fit_skew_normal(
     const double *z_null, int B, int refine_mle,
     double *xi_out, double *omega_out, double *alpha_out
 ) {
     if (B < 20) return -1;
     double m1 = 0.0;
-    for (int b = 0; b < B; b++) m1 += z_null[b];
+    for (int b = 0; b < B; b++) {
+        if (!isfinite(z_null[b])) return -1;
+        m1 += z_null[b];
+    }
     m1 /= (double)B;
 
-    double m2 = 0.0, m3 = 0.0;
+    double m2 = 0.0, m3 = 0.0, m4 = 0.0;
     for (int b = 0; b < B; b++) {
         double d = z_null[b] - m1;
         double d2 = d * d;
         m2 += d2;
         m3 += d2 * d;
+        m4 += d2 * d2;
     }
     double var = m2 / (double)(B - 1);
     if (!(var > 1e-10) || !isfinite(var)) return -1;
     double sd = sqrt(var);
-    double skew = (m3 / (double)B) / (sd * sd * sd);
-    if (!isfinite(skew)) skew = 0.0;
+    double kurt = (m4 / (double)B) / (var * var);
+    /* Reject discrete spike-and-slab / bimodal / heavy-tailed resamples incompatible with SN family */
+    if (!isfinite(kurt) || kurt < 1.6 || kurt > 8.5) return -1;
 
-    /* Clamp skewness strictly inside theoretical SN range (-0.99527, +0.99527) */
-    if (skew > 0.92) skew = 0.92;
-    if (skew < -0.92) skew = -0.92;
+    double skew = (m3 / (double)B) / (sd * sd * sd);
+    if (!isfinite(skew)) return -1;
+    /* If empirical skewness wildly exceeds theoretical SN maximum (~0.99527), reject degenerate SN */
+    if (fabs(skew) > 1.80) return -1;
+
+    /* Clamp initial MoM skewness strictly inside theoretical SN range (-0.99527, +0.99527) */
+    double skew_init = skew;
+    if (skew_init > 0.92) skew_init = 0.92;
+    if (skew_init < -0.92) skew_init = -0.92;
 
     const double b_const = 0.79788456080286535588; /* sqrt(2 / pi) */
-    double abs_g = fabs(skew);
+    double abs_g = fabs(skew_init);
     double c = cbrt(2.0 * abs_g / (4.0 - 3.14159265358979323846));
-    double mu_z = (skew >= 0.0 ? 1.0 : -1.0) * (c / sqrt(1.0 + c * c));
+    double mu_z = (skew_init >= 0.0 ? 1.0 : -1.0) * (c / sqrt(1.0 + c * c));
     double delta = mu_z / b_const;
     if (delta > 0.985) delta = 0.985;
     if (delta < -0.985) delta = -0.985;
@@ -333,8 +389,6 @@ static int sm_fit_skew_normal(
             double n_xi = xi + scale * step[0];
             double n_lw = lw + scale * step[1];
             double n_al = alpha + scale * step[2];
-            if (n_al > 15.0) n_al = 15.0;
-            if (n_al < -15.0) n_al = -15.0;
             if (n_lw < log(0.2 * sd) || n_lw > log(5.0 * sd)) break;
 
             /* Verify objective improved */
@@ -360,13 +414,34 @@ static int sm_fit_skew_normal(
         }
     }
 
-    /* Quick moment sanity check on fitted SN */
+    /* Barry et al. (2024) |delta| < 0.995 non-degeneracy check + moment & CDF goodness-of-fit check */
     double f_delta = alpha / sqrt(1.0 + alpha * alpha);
+    if (!isfinite(f_delta) || fabs(f_delta) >= 0.995 || !(omega > 0.0) || !isfinite(xi)) {
+        return -1;
+    }
     double f_muz = b_const * f_delta;
     double f_mean = xi + omega * f_muz;
     double f_sd = omega * sqrt(fmax(1.0 - f_muz * f_muz, 1e-8));
     if (fabs(f_mean - m1) > 0.35 * sd || f_sd < 0.5 * sd || f_sd > 1.8 * sd) {
         return -1;
+    }
+
+    /* 4-point Kolmogorov CDF goodness-of-fit check across body & shoulders */
+    const double knots[4] = { m1 - 1.5 * sd, m1 - 0.5 * sd, m1 + 0.5 * sd, m1 + 1.5 * sd };
+    int cnts[4] = { 0, 0, 0, 0 };
+    for (int b = 0; b < B; b++) {
+        double zb = z_null[b];
+        if (zb <= knots[0]) cnts[0]++;
+        if (zb <= knots[1]) cnts[1]++;
+        if (zb <= knots[2]) cnts[2]++;
+        if (zb <= knots[3]) cnts[3]++;
+    }
+    double ks_tol = fmax(0.12, 2.5 / sqrt((double)B));
+    double inv_B = 1.0 / (double)B;
+    for (int q = 0; q < 4; q++) {
+        double f_emp = (double)cnts[q] * inv_B;
+        double f_th = sm_skewnorm_cdf(knots[q], xi, omega, alpha);
+        if (fabs(f_emp - f_th) > ks_tol) return -1;
     }
 
     *xi_out = xi;
@@ -391,6 +466,8 @@ typedef struct {
     double *alpha_out;
     double *rinv_out;
     double *rcorr_out;
+    double *u_tot_out;
+    double *a_tot_out;
     uint8_t *valid_out;
     double **tls_mu;
     double **tls_tmp;
@@ -429,8 +506,10 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
     memset(gam, 0, (size_t)p * sizeof(double));
     memset(rinv, 0, (size_t)(p * p) * sizeof(double));
     memset(rcorr, 0, (size_t)p * sizeof(double));
+    ctx->u_tot_out[g] = 0.0;
+    ctx->a_tot_out[g] = 0.0;
 
-    if (nnz_g <= 0) {
+    if (nnz_g <= 0 || N <= 0) {
         ctx->alpha_out[g] = 0.0;
         ctx->valid_out[g] = 0;
         return;
@@ -458,8 +537,8 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
     gam[0] = log(sum_y / (double)N);
     double H[32 * 32], grad[32], step[32];
 
-    /* 1. Warm-start Poisson IRLS (4 iterations with vectorized vvexp) */
-    for (int it = 0; it < 4; it++) {
+    /* 1. Warm-start Poisson IRLS (up to 8 iterations with vectorized vvexp) */
+    for (int it = 0; it < 8; it++) {
         sm_eval_exp_zgam(N, p, ctx->Z, gam, mu_buf);
         memset(H, 0, (size_t)(p * p) * sizeof(double));
         for (int k = 0; k < p; k++) grad[k] = zy[k];
@@ -484,7 +563,7 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
         }
         double sc = (max_s > 1.5) ? (1.5 / max_s) : 1.0;
         for (int k = 0; k < p; k++) gam[k] += sc * step[k];
-        if (max_s < 1e-5) break;
+        if (max_s < 1e-6) break;
     }
 
     /* Evaluate mu_buf once at Poisson MLE and reuse across MoM + all dispersion Newton steps! */
@@ -509,11 +588,11 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
     if (alpha > 20.0) alpha = 20.0;
     double log_theta = -log(alpha);
 
-    /* 4 damped Newton-Raphson steps on log_theta reusing cached mu_buf + vectorized vvlog! */
+    /* 6 damped Newton-Raphson steps on log_theta reusing cached mu_buf + vectorized vvlog! */
     double lut_d0[64], lut_d1[64];
     lut_d0[0] = 0.0;
     lut_d1[0] = 0.0;
-    for (int it = 0; it < 4; it++) {
+    for (int it = 0; it < 6; it++) {
         double theta = exp(log_theta);
         for (int m = 0; m < 63; m++) {
             double inv = 1.0 / (theta + (double)m);
@@ -571,13 +650,13 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
         log_theta += st;
         if (log_theta < -3.0) { log_theta = -3.0; break; }
         if (log_theta > 8.0) { log_theta = 8.0; break; }
-        if (fabs(st) < 1e-3) break;
+        if (fabs(st) < 1e-5) break;
     }
 
     alpha = exp(-log_theta);
 
-    /* 3. Final NB IRLS with fixed alpha (up to 4 iterations with vvexp) */
-    for (int it = 0; it < 4; it++) {
+    /* 3. Final NB IRLS with fixed alpha (up to 8 iterations with vvexp) */
+    for (int it = 0; it < 8; it++) {
         sm_eval_exp_zgam(N, p, ctx->Z, gam, mu_buf);
         memset(H, 0, (size_t)(p * p) * sizeof(double));
         memset(grad, 0, (size_t)p * sizeof(double));
@@ -609,17 +688,19 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
         }
         double sc = (max_s > 1.0) ? (1.0 / max_s) : 1.0;
         for (int k = 0; k < p; k++) gam[k] += sc * step[k];
-        if (max_s < 1e-6) break;
+        if (max_s < 1e-7) break;
     }
 
     /* Final exact Fisher info H = Z^T A_g Z + 1e-9 I = R_g^T R_g, R_g^{-1}, and v_g = R_g^{-T} (Z^T r_g) */
     sm_eval_exp_zgam(N, p, ctx->Z, gam, mu_buf);
     memset(H, 0, (size_t)(p * p) * sizeof(double));
     memset(grad, 0, (size_t)p * sizeof(double));
+    double u_tot = 0.0, a_tot = 0.0;
     for (int64_t idx = c0; idx < c1; idx++) {
         int32_t row = ctx->row_idx[idx];
         double y = (double)ctx->vals[idx];
         double u_val = y / (1.0 + alpha * mu_buf[row]);
+        u_tot += u_val;
         const double *zi = ctx->Z + (int64_t)row * p;
         for (int k = 0; k < p; k++) grad[k] += u_val * zi[k];
     }
@@ -627,6 +708,7 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
         const double *zi = ctx->Z + i * p;
         double mu = mu_buf[i];
         double a_val = mu / (1.0 + alpha * mu);
+        a_tot += a_val;
         for (int k = 0; k < p; k++) {
             double az = a_val * zi[k];
             grad[k] -= az;
@@ -642,6 +724,8 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
             rcorr[q] = s;
         }
     }
+    ctx->u_tot_out[g] = u_tot;
+    ctx->a_tot_out[g] = a_tot;
     ctx->alpha_out[g] = alpha;
     ctx->valid_out[g] = 1;
 }
@@ -831,6 +915,8 @@ typedef struct {
     const double *Phi_ext;      /* [N, p * R] */
     uint64_t *mask_out;         /* [N, P_chunk * W] */
     double *W_phi_out;          /* [P_chunk * W * 64, p * R] */
+    double *Q_pool_out;         /* [P_chunk, p_sym * R] (non-NULL in low_moi) */
+    int64_t *pool_sz_out;       /* [P_chunk] (non-NULL in low_moi) */
     uint64_t seed;
     int64_t guide_offset;
 } sceptre_crt_pack_ctx;
@@ -850,6 +936,8 @@ static void sceptre_crt_pack_worker(void *vctx, int64_t lp, int tid) {
     const int B = ctx->B;
     const int W = ctx->W;
     const int pR = ctx->pR;
+    const int R = (p > 0) ? (pR / p) : 0;
+    const int p_sym = (p * (p + 1)) / 2;
     const int64_t stride_m = (int64_t)P_chunk * W;
 
     const int64_t d0 = ctx->d_ptr[lp];
@@ -858,6 +946,11 @@ static void sceptre_crt_pack_worker(void *vctx, int64_t lp, int tid) {
 
     double *w_phi_p = ctx->W_phi_out + lp * ((int64_t)W * 64) * pR;
     memset(w_phi_p, 0, (size_t)(W * 64 * pR) * sizeof(double));
+    if (ctx->Q_pool_out) {
+        memset(ctx->Q_pool_out + lp * (int64_t)(p_sym * R), 0, (size_t)(p_sym * R) * sizeof(double));
+    }
+    if (ctx->pool_sz_out) ctx->pool_sz_out[lp] = 0;
+
     for (int64_t i = 0; i < N; i++) {
         uint64_t *mp = ctx->mask_out + i * stride_m + lp * W;
         for (int w = 0; w < W; w++) mp[w] = 0ULL;
@@ -943,7 +1036,7 @@ static void sceptre_crt_pack_worker(void *vctx, int64_t lp, int tid) {
             }
         }
     } else {
-        /* LOW-MOI: Restricted pool I_p = {d_{ip} == 1} U I_NTC (or all cells if n_ntc == 0) */
+        /* LOW-MOI: Strictly restricted pool I_p = {d_{ip} == 1} U I_NTC (or all cells if n_ntc == 0) */
         uint8_t *in_d = (uint8_t *)calloc((size_t)N, 1);
         if (!in_d) return;
         for (int64_t idx = d0; idx < d1; idx++) in_d[ctx->d_idx[idx]] = 1;
@@ -980,6 +1073,26 @@ static void sceptre_crt_pack_worker(void *vctx, int64_t lp, int tid) {
         if (n_pool <= k_obs) {
             free(pool); free(pool_y);
             return;
+        }
+        if (ctx->pool_sz_out) ctx->pool_sz_out[lp] = n_pool;
+
+        /* Precompute pool Gram projection Q_pool[lp, vech(k, l), r] = sum_{i in I_p} z_{ik} z_{il} Phi_{ir} */
+        if (ctx->Q_pool_out && R > 0) {
+            double *q_p = ctx->Q_pool_out + lp * (int64_t)(p_sym * R);
+            for (int64_t m = 0; m < n_pool; m++) {
+                int32_t row = pool[m];
+                const double *zi = ctx->Z + (int64_t)row * p;
+                const double *phi_base = ctx->Phi_ext + (int64_t)row * pR; /* block 0 == Phi[row, 0..R-1] */
+                int kl = 0;
+                for (int k = 0; k < p; k++) {
+                    double zk = zi[k];
+                    for (int l = k; l < p; l++, kl++) {
+                        double zkl = zk * zi[l];
+                        double *q_kl = q_p + kl * R;
+                        for (int r = 0; r < R; r++) q_kl[r] += zkl * phi_base[r];
+                    }
+                }
+            }
         }
 
         /* Fit logistic propensity on Z[pool] */
@@ -1108,9 +1221,11 @@ static void sceptre_crt_pack_worker(void *vctx, int64_t lp, int tid) {
 /* Shared helper: evaluate one (guide, gene) pair given precomputed sk_mat[(B+1) * p] or NULL */
 static inline void sceptre_score_one_pair(
     int B, int p, int R, int fit_sn,
+    int64_t k_obs, int64_t n_ctrl, double alp_g,
+    double u_ctrl, double a_ctrl_base, int subtract_t2_from_ctrl,
     const double *term1_p,
     const double *w_phi_p,      /* [W * 64, p * R] (used when s_blk is NULL) */
-    const float *s_blk_col,     /* optional AMX-precomputed S_blk + (lp*W*64*p)*G_blk + g_loc (stride G_blk) */
+    const double *s_blk_col,    /* optional dgemm-precomputed S_blk + (lp*W*64*p)*G_blk + g_loc (stride G_blk) */
     int s_stride,
     const double *psi_g,        /* [R] */
     const double *rinv_g,       /* [p, p] upper-triangular */
@@ -1127,8 +1242,8 @@ static inline void sceptre_score_one_pair(
 
     for (int b = 0; b <= B; b++) {
         if (s_blk_col != NULL) {
-            const float *sb = s_blk_col + (int64_t)(b * p) * s_stride;
-            for (int k = 0; k < p; k++) sk[k] = (double)sb[k * s_stride];
+            const double *sb = s_blk_col + (int64_t)(b * p) * s_stride;
+            for (int k = 0; k < p; k++) sk[k] = sb[k * s_stride];
         } else {
             const double *wb = w_phi_p + (int64_t)b * pR;
             for (int k = 0; k < p; k++) {
@@ -1157,7 +1272,7 @@ static inline void sceptre_score_one_pair(
     double z_obs = z_buf[0];
     const double *z_null = z_buf + 1;
 
-    /* Empirical two-sided randomization p-value */
+    /* Empirical two-sided randomization p-value (Phipson & Smyth 2010 — strictly >= 1/(B+1)) */
     double abs_obs = fabs(z_obs);
     int n_ge = 0;
     double mean_null = 0.0;
@@ -1187,8 +1302,25 @@ static inline void sceptre_score_one_pair(
         }
     }
 
-    double t2_pos = (term2_obs > 0.0) ? term2_obs : 0.0;
-    double lfc = log2((term1_obs + 0.5) / (t2_pos + 0.5));
+    /* De-pooled covariate-adjusted NB fold-change (exact across low & high counts and guide prevalences) */
+    double lfc = 0.0;
+    if (k_obs > 0 && n_ctrl > 0) {
+        double t2_pos = (term2_obs > 0.0) ? term2_obs : 0.0;
+        double a_ctrl = subtract_t2_from_ctrl ? (a_ctrl_base - t2_pos) : a_ctrl_base;
+        double ac_pos = (a_ctrl > 0.0) ? a_ctrl : 0.0;
+        double uc_pos = (u_ctrl > 0.0) ? u_ctrl : 0.0;
+        double mean_a = (t2_pos + ac_pos) / (double)(k_obs + n_ctrl);
+        double scale_u = 1.0 - alp_g * mean_a;
+        if (scale_u < 1e-4) scale_u = 1e-4;
+        if (scale_u > 1.0) scale_u = 1.0;
+        int64_t min_grp = (k_obs < n_ctrl) ? k_obs : n_ctrl;
+        double eps_cell = (0.5 * scale_u) / (double)min_grp;
+        double eps_p = (double)k_obs * eps_cell;
+        double eps_c = (double)n_ctrl * eps_cell;
+        double r_p = (term1_obs + eps_p) / (t2_pos + eps_p);
+        double r_c = (uc_pos + eps_c) / (ac_pos + eps_c);
+        if (r_p > 0.0 && r_c > 0.0) lfc = log2(r_p / r_c);
+    }
 
     *stat_out = z_obs;
     *pval_out = p_final;
@@ -1200,13 +1332,14 @@ typedef struct {
     int64_t G;
     int64_t g_blk_start;
     int g_blk_cols;
-    const float *S_blk;         /* [P_chunk * W * 64 * p, g_blk_cols] from AMX cblas_sgemm in trans mode */
+    const double *S_blk;        /* [P_chunk * W * 64 * p, g_blk_cols] from Accelerate cblas_dgemm in trans mode */
     int P_chunk;
     int p;
     int B;
     int W;
     int R;
     int fit_sn;
+    int low_moi;
     const int64_t *col_ptr;
     const int32_t *row_idx;
     const int32_t *vals;
@@ -1215,10 +1348,17 @@ typedef struct {
     const double *alpha;
     const double *rinv;
     const double *rcorr;
+    const double *u_tot;
+    const double *a_tot;
     const uint8_t *valid;
     const double *Psi;
+    const int64_t *d_ptr;
     const uint64_t *mask;
     const double *W_phi;
+    /* low-MOI NTC pool projection fields (non-NULL when low_moi == 1) */
+    const uint8_t *is_ntc_cell;
+    const double *Q_pool;
+    const int64_t *pool_sz;
     /* cis-only fields (NULL in trans mode) */
     const int64_t *pair_gene_ptr;
     const int32_t *pair_guide_local;
@@ -1231,19 +1371,58 @@ typedef struct {
     int64_t guide_offset;
     double **tls_term1;         /* [32][P_chunk * W * 64] */
     double **tls_zbuf;          /* [32][B + 1] */
+    double **tls_udpz;          /* [32][P_chunk * p] */
 } sceptre_crt_eval_ctx;
+
+static inline void sceptre_build_low_moi_proj(
+    int p, int R, const double *q_pool_lp, const double *psi_g,
+    const double *u_ntc_z, const double *u_dp_z_lp,
+    double *rinv_out, double *rcorr_out, double *a_pool0_out
+) {
+    double H_pg[32 * 32], a_pool_z[32], g_pg[32];
+    int kl = 0;
+    for (int k = 0; k < p; k++) {
+        for (int l = k; l < p; l++, kl++) {
+            const double *qr = q_pool_lp + kl * R;
+            double s = 0.0;
+            for (int r = 0; r < R; r++) s += qr[r] * psi_g[r];
+            H_pg[k * p + l] = s;
+            H_pg[l * p + k] = s;
+        }
+    }
+    for (int k = 0; k < p; k++) a_pool_z[k] = H_pg[k]; /* Z[:, 0] == 1 -> H_pg[0, k] = sum_{i in I_p} a_i z_{ik} */
+    *a_pool0_out = a_pool_z[0];
+
+    H_pg[0] += 1e-8;
+    for (int k = 1; k < p; k++) H_pg[k * p + k] += 1e-6;
+    if (sm_chol_upper(p, H_pg) == 0) {
+        sm_invert_upper(p, H_pg, rinv_out);
+        for (int k = 0; k < p; k++) g_pg[k] = (u_ntc_z[k] + u_dp_z_lp[k]) - a_pool_z[k];
+        for (int q = 0; q < p; q++) {
+            double s = 0.0;
+            for (int k = 0; k <= q; k++) s += rinv_out[k * p + q] * g_pg[k];
+            rcorr_out[q] = s;
+        }
+    } else {
+        memset(rinv_out, 0, (size_t)(p * p) * sizeof(double));
+        memset(rcorr_out, 0, (size_t)p * sizeof(double));
+    }
+}
 
 static void sceptre_crt_eval_worker(void *vctx, int64_t g_rel, int tid) {
     const sceptre_crt_eval_ctx *ctx = (const sceptre_crt_eval_ctx *)vctx;
     const int64_t g = ctx->g_blk_start + g_rel;
+    const int64_t N = ctx->N;
     const int P_chunk = ctx->P_chunk;
     const int p = ctx->p;
     const int B = ctx->B;
     const int W = ctx->W;
     const int R = ctx->R;
     const int pR = p * R;
+    const int p_sym = (p * (p + 1)) / 2;
     const int K_pad = P_chunk * W * 64;
     const int is_cis = (ctx->pair_gene_ptr != NULL);
+    const int use_low_pool = (ctx->low_moi && ctx->is_ntc_cell != NULL && ctx->Q_pool != NULL && ctx->pool_sz != NULL);
 
     int64_t cis_p0 = 0, cis_p1 = 0;
     if (is_cis) {
@@ -1273,13 +1452,21 @@ static void sceptre_crt_eval_worker(void *vctx, int64_t g_rel, int tid) {
 
     double *term1 = ctx->tls_term1[tid];
     double *z_buf = ctx->tls_zbuf[tid];
+    double *udpz = ctx->tls_udpz[tid];
     memset(term1, 0, (size_t)K_pad * sizeof(double));
+    double u_ntc_z[32];
+    if (use_low_pool) {
+        memset(u_ntc_z, 0, (size_t)p * sizeof(double));
+        memset(udpz, 0, (size_t)(P_chunk * p) * sizeof(double));
+    }
 
     const double *gam = ctx->gamma + g * p;
     const double alp = ctx->alpha[g];
     const double *psi_g = ctx->Psi + g * R;
     const double *rinv_g = ctx->rinv + g * p * p;
     const double *rcorr_g = ctx->rcorr + g * p;
+    const double u_tot_g = ctx->u_tot[g];
+    const double a_tot_g = ctx->a_tot[g];
 
     const int64_t c0 = ctx->col_ptr[g];
     const int64_t c1 = ctx->col_ptr[g + 1];
@@ -1297,32 +1484,72 @@ static void sceptre_crt_eval_worker(void *vctx, int64_t g_rel, int tid) {
             double mu = exp(eta);
             double u = y / (1.0 + alp * mu);
 
+            int row_is_ntc = use_low_pool ? (int)ctx->is_ntc_cell[row] : 0;
+            if (row_is_ntc) {
+                for (int k = 0; k < p; k++) u_ntc_z[k] += u * zi[k];
+            }
+
             const uint64_t *m_row = ctx->mask + (int64_t)row * stride_m;
-            for (int pw = 0; pw < P_chunk * W; pw++) {
-                uint64_t bits = m_row[pw];
-                if (!bits) continue;
-                double *t_base = term1 + pw * 64;
-                while (bits) {
-                    int bit = sm_ctz64(bits);
-                    bits &= bits - 1ULL;
-                    t_base[bit] += u;
+            for (int lp = 0; lp < P_chunk; lp++) {
+                const uint64_t *mp = m_row + lp * W;
+                if (use_low_pool && !row_is_ntc && (mp[0] & 1ULL)) {
+                    double *udz_lp = udpz + lp * p;
+                    for (int k = 0; k < p; k++) udz_lp[k] += u * zi[k];
+                }
+                double *t_lp = term1 + lp * W * 64;
+                for (int w = 0; w < W; w++) {
+                    uint64_t bits = mp[w];
+                    if (!bits) continue;
+                    double *t_base = t_lp + w * 64;
+                    while (bits) {
+                        int bit = sm_ctz64(bits);
+                        bits &= bits - 1ULL;
+                        t_base[bit] += u;
+                    }
                 }
             }
         }
         int g_cols = ctx->g_blk_cols;
         for (int lp = 0; lp < P_chunk; lp++) {
             int64_t oidx = (ctx->guide_offset + lp) * ctx->out_G_stride + g;
-            const float *s_col = (ctx->S_blk != NULL)
+            int64_t k_obs = ctx->d_ptr[lp + 1] - ctx->d_ptr[lp];
+            const double *s_col = (ctx->S_blk != NULL)
                 ? (ctx->S_blk + ((int64_t)lp * W * 64 * p) * g_cols + g_rel)
                 : NULL;
-            sceptre_score_one_pair(
-                B, p, R, ctx->fit_sn,
-                term1 + lp * W * 64,
-                ctx->W_phi + (int64_t)lp * W * 64 * pR,
-                s_col, g_cols,
-                psi_g, rinv_g, rcorr_g, z_buf,
-                &ctx->stat_out[oidx], &ctx->pval_out[oidx], &ctx->lfc_out[oidx]
-            );
+            const double *t1_lp = term1 + lp * W * 64;
+
+            if (use_low_pool) {
+                int64_t n_pool = ctx->pool_sz[lp];
+                int64_t n_ctrl = n_pool - k_obs;
+                if (k_obs <= 0 || n_ctrl <= 0 || (t1_lp[0] <= 0.0 && u_ntc_z[0] <= 0.0)) {
+                    ctx->stat_out[oidx] = 0.0;
+                    ctx->pval_out[oidx] = 1.0;
+                    ctx->lfc_out[oidx] = 0.0;
+                    continue;
+                }
+                double rinv_loc[32 * 32], rcorr_loc[32], a_pool0 = 0.0;
+                sceptre_build_low_moi_proj(
+                    p, R, ctx->Q_pool + lp * (int64_t)(p_sym * R), psi_g,
+                    u_ntc_z, udpz + lp * p, rinv_loc, rcorr_loc, &a_pool0
+                );
+                sceptre_score_one_pair(
+                    B, p, R, ctx->fit_sn, k_obs, n_ctrl, alp,
+                    u_ntc_z[0], a_pool0, 1,
+                    t1_lp, ctx->W_phi + (int64_t)lp * W * 64 * pR, s_col, g_cols,
+                    psi_g, rinv_loc, rcorr_loc, z_buf,
+                    &ctx->stat_out[oidx], &ctx->pval_out[oidx], &ctx->lfc_out[oidx]
+                );
+            } else {
+                int64_t n_ctrl = N - k_obs;
+                double u_ctrl = (u_tot_g > t1_lp[0]) ? (u_tot_g - t1_lp[0]) : 0.0;
+                sceptre_score_one_pair(
+                    B, p, R, ctx->fit_sn, k_obs, n_ctrl, alp,
+                    u_ctrl, a_tot_g, 1,
+                    t1_lp, ctx->W_phi + (int64_t)lp * W * 64 * pR, s_col, g_cols,
+                    psi_g, rinv_g, rcorr_g, z_buf,
+                    &ctx->stat_out[oidx], &ctx->pval_out[oidx], &ctx->lfc_out[oidx]
+                );
+            }
         }
     } else {
         for (int64_t idx = c0; idx < c1; idx++) {
@@ -1336,10 +1563,19 @@ static void sceptre_crt_eval_worker(void *vctx, int64_t g_rel, int tid) {
             double mu = exp(eta);
             double u = y / (1.0 + alp * mu);
 
+            int row_is_ntc = use_low_pool ? (int)ctx->is_ntc_cell[row] : 0;
+            if (row_is_ntc) {
+                for (int k = 0; k < p; k++) u_ntc_z[k] += u * zi[k];
+            }
+
             const uint64_t *m_row = ctx->mask + (int64_t)row * stride_m;
             for (int64_t q_idx = cis_p0; q_idx < cis_p1; q_idx++) {
                 int lp = ctx->pair_guide_local[q_idx];
                 const uint64_t *mp = m_row + lp * W;
+                if (use_low_pool && !row_is_ntc && (mp[0] & 1ULL)) {
+                    double *udz_lp = udpz + lp * p;
+                    for (int k = 0; k < p; k++) udz_lp[k] += u * zi[k];
+                }
                 double *t_lp = term1 + lp * W * 64;
                 for (int w = 0; w < W; w++) {
                     uint64_t bits = mp[w];
@@ -1354,14 +1590,41 @@ static void sceptre_crt_eval_worker(void *vctx, int64_t g_rel, int tid) {
         for (int64_t q_idx = cis_p0; q_idx < cis_p1; q_idx++) {
             int lp = ctx->pair_guide_local[q_idx];
             int64_t oidx = ctx->pair_out_idx[q_idx];
-            sceptre_score_one_pair(
-                B, p, R, ctx->fit_sn,
-                term1 + lp * W * 64,
-                ctx->W_phi + (int64_t)lp * W * 64 * pR,
-                NULL, 0,
-                psi_g, rinv_g, rcorr_g, z_buf,
-                &ctx->stat_out[oidx], &ctx->pval_out[oidx], &ctx->lfc_out[oidx]
-            );
+            int64_t k_obs = ctx->d_ptr[lp + 1] - ctx->d_ptr[lp];
+            const double *t1_lp = term1 + lp * W * 64;
+
+            if (use_low_pool) {
+                int64_t n_pool = ctx->pool_sz[lp];
+                int64_t n_ctrl = n_pool - k_obs;
+                if (k_obs <= 0 || n_ctrl <= 0 || (t1_lp[0] <= 0.0 && u_ntc_z[0] <= 0.0)) {
+                    ctx->stat_out[oidx] = 0.0;
+                    ctx->pval_out[oidx] = 1.0;
+                    ctx->lfc_out[oidx] = 0.0;
+                    continue;
+                }
+                double rinv_loc[32 * 32], rcorr_loc[32], a_pool0 = 0.0;
+                sceptre_build_low_moi_proj(
+                    p, R, ctx->Q_pool + lp * (int64_t)(p_sym * R), psi_g,
+                    u_ntc_z, udpz + lp * p, rinv_loc, rcorr_loc, &a_pool0
+                );
+                sceptre_score_one_pair(
+                    B, p, R, ctx->fit_sn, k_obs, n_ctrl, alp,
+                    u_ntc_z[0], a_pool0, 1,
+                    t1_lp, ctx->W_phi + (int64_t)lp * W * 64 * pR, NULL, 0,
+                    psi_g, rinv_loc, rcorr_loc, z_buf,
+                    &ctx->stat_out[oidx], &ctx->pval_out[oidx], &ctx->lfc_out[oidx]
+                );
+            } else {
+                int64_t n_ctrl = N - k_obs;
+                double u_ctrl = (u_tot_g > t1_lp[0]) ? (u_tot_g - t1_lp[0]) : 0.0;
+                sceptre_score_one_pair(
+                    B, p, R, ctx->fit_sn, k_obs, n_ctrl, alp,
+                    u_ctrl, a_tot_g, 1,
+                    t1_lp, ctx->W_phi + (int64_t)lp * W * 64 * pR, NULL, 0,
+                    psi_g, rinv_g, rcorr_g, z_buf,
+                    &ctx->stat_out[oidx], &ctx->pval_out[oidx], &ctx->lfc_out[oidx]
+                );
+            }
         }
     }
 }
@@ -1508,15 +1771,51 @@ static int cmp_double_asc(const void *a, const void *b) {
     return (da < db) ? -1 : (da > db ? 1 : 0);
 }
 
+typedef struct {
+    double m;
+    double a;
+    double w;
+} sm_tmm_gene;
+
+static int cmp_tmm_by_m(const void *pa, const void *pb) {
+    double a = ((const sm_tmm_gene *)pa)->m;
+    double b = ((const sm_tmm_gene *)pb)->m;
+    return (a < b) ? -1 : (a > b ? 1 : 0);
+}
+
+static int sm_check_gram_pd(int Dm, int q, const double *X) {
+    double XtX[16 * 16];
+    memset(XtX, 0, (size_t)(q * q) * sizeof(double));
+    for (int s = 0; s < Dm; s++) {
+        const double *xs = X + s * q;
+        for (int k = 0; k < q; k++) {
+            for (int l = k; l < q; l++) XtX[k * q + l] += xs[k] * xs[l];
+        }
+    }
+    double tol = 1e-9 * (double)Dm;
+    for (int i = 0; i < q; i++) {
+        for (int j = i; j < q; j++) {
+            double sum = XtX[i * q + j];
+            for (int k = 0; k < i; k++) sum -= XtX[k * q + i] * XtX[k * q + j];
+            if (i == j) {
+                if (!(sum > tol)) return -1;
+                XtX[i * q + i] = sqrt(sum);
+            } else {
+                XtX[i * q + j] = sum / XtX[i * q + i];
+            }
+        }
+    }
+    return 0;
+}
+
 static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
     (void)tid;
     const milode_qlf_ctx *ctx = (const milode_qlf_ctx *)vctx;
     const int64_t G = ctx->G;
-    const int p = ctx->p;
-    const int p0 = p - 1;
+    const int p_in = ctx->p;
     const int32_t r0 = ctx->nhood_ptr[m];
     const int32_t r1 = ctx->nhood_ptr[m + 1];
-    const int Dm = r1 - r0;
+    const int Dm_raw = r1 - r0;
 
     double *lfc_m = ctx->lfc_out + m * G;
     double *fstat_m = ctx->fstat_out + m * G;
@@ -1530,58 +1829,99 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
     ctx->d0_out[m] = NAN;
     ctx->s02_out[m] = NAN;
 
-    if (Dm <= p || p < 2 || Dm > 256) return;
+    if (Dm_raw <= 2 || p_in < 2 || p_in > 16) return;
 
-    /* 1. Extract neighborhood design matrices X_m [Dm, p] and null X_m0 [Dm, p-1] (dropping col 1) */
-    double *X_m = (double *)malloc((size_t)(Dm * p) * sizeof(double));
-    double *X_m0 = (double *)malloc((size_t)(Dm * p0) * sizeof(double));
-    double *lib_s = (double *)malloc((size_t)Dm * sizeof(double));
-    double *off_s = (double *)malloc((size_t)Dm * sizeof(double));
-    if (!X_m || !X_m0 || !lib_s || !off_s) {
-        free(X_m); free(X_m0); free(lib_s); free(off_s);
+    /* 1. Filter to active donor pseudobulks with positive library size (dropping 0-cell / 0-UMI donors) */
+    int32_t *act_rows = (int32_t *)malloc((size_t)Dm_raw * sizeof(int32_t));
+    double *lib_s = (double *)malloc((size_t)Dm_raw * sizeof(double));
+    if (!act_rows || !lib_s) {
+        free(act_rows); free(lib_s);
         return;
     }
-
+    int Dm = 0;
     double c_min = 1e300, c_max = -1e300;
-    for (int s = 0; s < Dm; s++) {
-        int samp = ctx->sample_of_row[r0 + s];
-        const double *xd = ctx->X_design + samp * p;
-        for (int k = 0; k < p; k++) X_m[s * p + k] = xd[k];
-        X_m0[s * p0 + 0] = xd[0];
-        for (int k = 2; k < p; k++) X_m0[s * p0 + (k - 1)] = xd[k];
-        if (xd[1] < c_min) c_min = xd[1];
-        if (xd[1] > c_max) c_max = xd[1];
-
+    for (int s = 0; s < Dm_raw; s++) {
         const double *prow = ctx->P_agg + (int64_t)(r0 + s) * G;
         double lsum = 0.0;
         for (int64_t g = 0; g < G; g++) lsum += prow[g];
-        lib_s[s] = lsum;
+        if (lsum > 0.0) {
+            int samp = ctx->sample_of_row[r0 + s];
+            double c_val = ctx->X_design[samp * p_in + 1];
+            if (c_val < c_min) c_min = c_val;
+            if (c_val > c_max) c_max = c_val;
+            act_rows[Dm] = r0 + s;
+            lib_s[Dm] = lsum;
+            Dm++;
+        }
     }
-
-    /* Check that X_m has full rank (both conditions represented & non-singular) */
-    if (!(c_max - c_min > 1e-8)) {
-        free(X_m); free(X_m0); free(lib_s); free(off_s);
+    if (Dm <= 2 || !(c_max - c_min > 1e-8)) {
+        free(act_rows); free(lib_s);
         return;
     }
-    {
-        double XtX[16 * 16];
-        memset(XtX, 0, (size_t)(p * p) * sizeof(double));
+
+    /* Select full-rank neighborhood design X_m [Dm, p] & null X_m0 [Dm, p0], dropping unidentifiable
+     * nuisance columns (e.g. batch dummies whose donors have 0 cells in neighborhood m) so df_resid = Dm - p
+     * is exact!
+     */
+    double *X_m = (double *)malloc((size_t)(Dm * p_in) * sizeof(double));
+    double *X_m0 = (double *)malloc((size_t)(Dm * p_in) * sizeof(double));
+    double *off_s = (double *)malloc((size_t)Dm * sizeof(double));
+    if (!X_m || !X_m0 || !off_s) {
+        free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
+        return;
+    }
+
+    int kept_nuis[16];
+    int n_nuis = 0;
+    for (int s = 0; s < Dm; s++) {
+        int samp = ctx->sample_of_row[act_rows[s]];
+        X_m0[s * 1 + 0] = ctx->X_design[samp * p_in + 0];
+    }
+    if (sm_check_gram_pd(Dm, 1, X_m0) != 0) {
+        free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
+        return;
+    }
+
+    for (int k = 2; k < p_in; k++) {
+        if (2 + n_nuis + 1 >= Dm) break; /* Leave >= 1 residual df after adding condition */
+        int cand_q = 1 + n_nuis + 1;
         for (int s = 0; s < Dm; s++) {
-            if (lib_s[s] <= 0.0) {
-                free(X_m); free(X_m0); free(lib_s); free(off_s);
-                return;
-            }
-            for (int k = 0; k < p; k++) {
-                for (int l = k; l < p; l++) XtX[k * p + l] += X_m[s * p + k] * X_m[s * p + l];
-            }
+            int samp = ctx->sample_of_row[act_rows[s]];
+            const double *xd = ctx->X_design + samp * p_in;
+            X_m0[s * cand_q + 0] = xd[0];
+            for (int j = 0; j < n_nuis; j++) X_m0[s * cand_q + 1 + j] = xd[kept_nuis[j]];
+            X_m0[s * cand_q + 1 + n_nuis] = xd[k];
         }
-        if (sm_chol_upper(p, XtX) != 0) {
-            free(X_m); free(X_m0); free(lib_s); free(off_s);
-            return;
+        if (sm_check_gram_pd(Dm, cand_q, X_m0) == 0) {
+            kept_nuis[n_nuis++] = k;
         }
     }
 
-    /* 2. Robinson & Oshlack (2010) TMM normalization log-offsets across Dm pseudobulks */
+    const int p0 = 1 + n_nuis;
+    const int p = 2 + n_nuis;
+    if (Dm <= p) {
+        free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
+        return;
+    }
+    for (int s = 0; s < Dm; s++) {
+        int samp = ctx->sample_of_row[act_rows[s]];
+        const double *xd = ctx->X_design + samp * p_in;
+        X_m0[s * p0 + 0] = xd[0];
+        X_m[s * p + 0] = xd[0];
+        X_m[s * p + 1] = xd[1];
+        for (int j = 0; j < n_nuis; j++) {
+            double v = xd[kept_nuis[j]];
+            X_m0[s * p0 + 1 + j] = v;
+            X_m[s * p + 2 + j] = v;
+        }
+    }
+    /* Verify condition (col 1) is linearly independent of intercept + active covariates in neighborhood m */
+    if (sm_check_gram_pd(Dm, p, X_m) != 0) {
+        free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
+        return;
+    }
+
+    /* 2. Robinson & Oshlack (2010) weighted double-trimmed TMM normalization log-offsets across Dm pseudobulks */
     double mean_lib = 0.0;
     for (int s = 0; s < Dm; s++) mean_lib += lib_s[s];
     mean_lib /= (double)Dm;
@@ -1594,44 +1934,81 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
         }
     }
 
-    double *m_vals = (double *)malloc((size_t)G * sizeof(double));
-    double tmm_log_f[256];
+    sm_tmm_gene *tmm_buf = (sm_tmm_gene *)malloc((size_t)G * sizeof(sm_tmm_gene));
+    double *a_sorted = (double *)malloc((size_t)G * sizeof(double));
+    double *tmm_log_f = (double *)malloc((size_t)Dm * sizeof(double));
+    if (!tmm_log_f) {
+        free(tmm_buf); free(a_sorted); free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
+        return;
+    }
     double sum_log_f = 0.0;
-    const double *ref_row = ctx->P_agg + (int64_t)(r0 + ref_s) * G;
+    const double *ref_row = ctx->P_agg + (int64_t)act_rows[ref_s] * G;
+    const double N_r = lib_s[ref_s];
     for (int s = 0; s < Dm; s++) {
-        if (s == ref_s || !m_vals) {
+        if (s == ref_s || !tmm_buf || !a_sorted) {
             tmm_log_f[s] = 0.0;
             continue;
         }
-        const double *s_row = ctx->P_agg + (int64_t)(r0 + s) * G;
+        const double *s_row = ctx->P_agg + (int64_t)act_rows[s] * G;
+        const double N_s = lib_s[s];
         int n_both = 0;
         for (int64_t g = 0; g < G; g++) {
-            if (s_row[g] > 0.0 && ref_row[g] > 0.0) {
-                m_vals[n_both++] = log((s_row[g] / lib_s[s]) / (ref_row[g] / lib_s[ref_s]));
+            double ys = s_row[g], yr = ref_row[g];
+            if (ys > 0.0 && yr > 0.0) {
+                double ps = ys / N_s, pr = yr / N_r;
+                double m_g = log(ps / pr);
+                double a_g = 0.5 * log(ps * pr);
+                double v_g = ((N_s > ys) ? ((N_s - ys) / (N_s * ys)) : (1.0 / N_s))
+                           + ((N_r > yr) ? ((N_r - yr) / (N_r * yr)) : (1.0 / N_r));
+                double w_g = (v_g > 1e-12) ? (1.0 / v_g) : 1.0;
+                tmm_buf[n_both].m = m_g;
+                tmm_buf[n_both].a = a_g;
+                tmm_buf[n_both].w = w_g;
+                a_sorted[n_both] = a_g;
+                n_both++;
             }
         }
         if (n_both >= 20) {
-            qsort(m_vals, (size_t)n_both, sizeof(double), cmp_double_asc);
+            qsort(a_sorted, (size_t)n_both, sizeof(double), cmp_double_asc);
+            int a_lo_idx = (int)(0.05 * n_both);
+            int a_hi_idx = n_both - 1 - a_lo_idx;
+            double a_lo = a_sorted[a_lo_idx];
+            double a_hi = a_sorted[a_hi_idx];
+
+            qsort(tmm_buf, (size_t)n_both, sizeof(sm_tmm_gene), cmp_tmm_by_m);
             int lo = (int)(0.30 * n_both);
             int hi = n_both - lo;
-            double acc = 0.0;
-            for (int j = lo; j < hi; j++) acc += m_vals[j];
-            tmm_log_f[s] = (hi > lo) ? (acc / (double)(hi - lo)) : 0.0;
+            double w_acc = 0.0, wm_acc = 0.0;
+            for (int j = lo; j < hi; j++) {
+                if (tmm_buf[j].a >= a_lo - 1e-12 && tmm_buf[j].a <= a_hi + 1e-12) {
+                    w_acc += tmm_buf[j].w;
+                    wm_acc += tmm_buf[j].w * tmm_buf[j].m;
+                }
+            }
+            if (w_acc <= 0.0 && hi > lo) {
+                for (int j = lo; j < hi; j++) {
+                    w_acc += tmm_buf[j].w;
+                    wm_acc += tmm_buf[j].w * tmm_buf[j].m;
+                }
+            }
+            tmm_log_f[s] = (w_acc > 0.0) ? (wm_acc / w_acc) : 0.0;
         } else {
             tmm_log_f[s] = 0.0;
         }
         sum_log_f += tmm_log_f[s];
     }
-    free(m_vals);
+    free(tmm_buf);
+    free(a_sorted);
     double mean_log_f = sum_log_f / (double)Dm;
     for (int s = 0; s < Dm; s++) {
         off_s[s] = log(lib_s[s]) + (tmm_log_f[s] - mean_log_f);
     }
+    free(tmm_log_f);
 
     /* 3. Identify testable genes in neighborhood m & estimate Cox-Reid APL NB dispersion */
     int32_t *expr_genes = (int32_t *)malloc((size_t)G * sizeof(int32_t));
     if (!expr_genes) {
-        free(X_m); free(X_m0); free(lib_s); free(off_s);
+        free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
         return;
     }
     int64_t n_expr = 0;
@@ -1639,7 +2016,7 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
         double tot = 0.0;
         int nz_s = 0;
         for (int s = 0; s < Dm; s++) {
-            double v = ctx->P_agg[(int64_t)(r0 + s) * G + g];
+            double v = ctx->P_agg[(int64_t)act_rows[s] * G + g];
             tot += v;
             if (v > 0.0) nz_s++;
         }
@@ -1648,7 +2025,7 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
         }
     }
     if (n_expr == 0) {
-        free(expr_genes); free(X_m); free(X_m0); free(lib_s); free(off_s);
+        free(expr_genes); free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
         return;
     }
 
@@ -1660,7 +2037,7 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
         for (int j = 0; j < n_sub; j++) {
             int64_t g = expr_genes[(j * n_expr) / n_sub];
             for (int s = 0; s < Dm; s++) {
-                Y_sub[j * Dm + s] = ctx->P_agg[(int64_t)(r0 + s) * G + g];
+                Y_sub[j * Dm + s] = ctx->P_agg[(int64_t)act_rows[s] * G + g];
             }
         }
         static const double grid_a[11] = {
@@ -1697,28 +2074,33 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
     /* 4. Fit Full vs Reduced Null NB GLMs for all n_expr genes in neighborhood m */
     double *delta_dev = (double *)malloc((size_t)n_expr * sizeof(double));
     double *s2_raw = (double *)malloc((size_t)n_expr * sizeof(double));
-    double *z_log_s2 = (double *)malloc((size_t)n_expr * sizeof(double));
-    if (!delta_dev || !s2_raw || !z_log_s2) {
-        free(delta_dev); free(s2_raw); free(z_log_s2);
-        free(expr_genes); free(X_m); free(X_m0); free(lib_s); free(off_s);
+    double *df_gene = (double *)malloc((size_t)n_expr * sizeof(double));
+    double *y_buf = (double *)malloc((size_t)Dm * sizeof(double));
+    if (!delta_dev || !s2_raw || !df_gene || !y_buf) {
+        free(delta_dev); free(s2_raw); free(df_gene); free(y_buf);
+        free(expr_genes); free(act_rows); free(lib_s); free(X_m); free(X_m0); free(off_s);
         return;
     }
 
     double df_res = (double)(Dm - p);
-    double y_buf[256], beta_full[16], beta_null[16];
+    double beta_full[16], beta_null[16];
     const double inv_ln2 = 1.44269504088896340736;
 
     for (int64_t idx = 0; idx < n_expr; idx++) {
         int64_t g = expr_genes[idx];
+        double tot_y = 0.0;
         for (int s = 0; s < Dm; s++) {
-            y_buf[s] = ctx->P_agg[(int64_t)(r0 + s) * G + g];
+            double v = ctx->P_agg[(int64_t)act_rows[s] * G + g];
+            y_buf[s] = v;
+            tot_y += v;
         }
         double dev_full = 0.0, dev_null = 0.0;
         milode_fit_nb_glm_small(Dm, p, y_buf, X_m, off_s, alpha_hat, beta_full, &dev_full);
         milode_fit_nb_glm_small(Dm, p0, y_buf, X_m0, off_s, alpha_hat, beta_null, &dev_null);
 
-        /* Also compute Pearson chi^2 under full model to guard against low-count deviance deflation */
+        /* Pearson chi^2 & Lun-Smyth (2017) exact zero-fitted residual df check */
         double pearson = 0.0;
+        int n_pos_mu = 0;
         for (int s = 0; s < Dm; s++) {
             const double *xs = X_m + s * p;
             double eta = off_s[s];
@@ -1726,6 +2108,7 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
             if (eta > 20.0) eta = 20.0;
             if (eta < -20.0) eta = -20.0;
             double mu = fmax(exp(eta), 1e-12);
+            if (mu > 1e-4) n_pos_mu++;
             double diff = y_buf[s] - mu;
             pearson += (diff * diff) / (mu * (1.0 + alpha_hat * mu));
         }
@@ -1734,88 +2117,98 @@ static void milode_qlf_worker(void *vctx, int64_t m, int tid) {
         if (d_drop < 0.0) d_drop = 0.0;
         delta_dev[idx] = d_drop;
 
-        /* edgeR QL dispersion: max of residual deviance and Pearson chi^2 avoids small-count saddlepoint deflation */
-        double ql_disp = fmax(dev_full, pearson) / df_res;
-        if (ql_disp < 0.1) ql_disp = 0.1;
+        double df_g = (n_pos_mu < Dm) ? fmax((double)(n_pos_mu - (p - 1)), 1.0) : df_res;
+        df_gene[idx] = df_g;
+
+        /* Use exact NB residual deviance when mean count >= 2; guard sparse <2 counts with Pearson chi^2 */
+        double num_ql = ((tot_y / (double)Dm) >= 2.0) ? dev_full : fmax(dev_full, pearson);
+        double ql_disp = num_ql / df_g;
+        if (ql_disp < 0.05) ql_disp = 0.05;
         s2_raw[idx] = ql_disp;
-        z_log_s2[idx] = log(ql_disp);
         lfc_m[g] = beta_full[1] * inv_ln2;
     }
 
-    /* 5. Smyth (2004) Empirical Bayes squeezeVar on s2_raw[0..n_expr-1] */
+    /* 5. Smyth (2004) Empirical Bayes squeezeVar on covariate-adjusted log dispersions e_g */
     double d0 = 20.0, s02 = 1.0;
     if (n_expr >= 10) {
-        double *z_sorted = (double *)malloc((size_t)n_expr * sizeof(double));
-        if (z_sorted) {
-            memcpy(z_sorted, z_log_s2, (size_t)n_expr * sizeof(double));
-            qsort(z_sorted, (size_t)n_expr, sizeof(double), cmp_double_asc);
+        double *e_sorted = (double *)malloc((size_t)n_expr * sizeof(double));
+        if (e_sorted) {
+            double mean_trig_res = 0.0;
+            for (int64_t idx = 0; idx < n_expr; idx++) {
+                double half_nu = 0.5 * df_gene[idx];
+                e_sorted[idx] = log(s2_raw[idx]) - sm_digamma(half_nu) + log(half_nu);
+                mean_trig_res += sm_trigamma(half_nu);
+            }
+            mean_trig_res /= (double)n_expr;
+            qsort(e_sorted, (size_t)n_expr, sizeof(double), cmp_double_asc);
             /* Trim 5% tails for outlier-robust EB prior estimation */
             int64_t lo = (int64_t)(0.05 * (double)n_expr);
             int64_t hi = n_expr - lo;
             if (hi - lo < 6) { lo = 0; hi = n_expr; }
-            double z_mean = 0.0;
-            for (int64_t j = lo; j < hi; j++) z_mean += z_sorted[j];
-            z_mean /= (double)(hi - lo);
-            double z_var = 0.0;
+            double e_mean = 0.0;
+            for (int64_t j = lo; j < hi; j++) e_mean += e_sorted[j];
+            e_mean /= (double)(hi - lo);
+            double e_var = 0.0;
             for (int64_t j = lo; j < hi; j++) {
-                double d = z_sorted[j] - z_mean;
-                z_var += d * d;
+                double d = e_sorted[j] - e_mean;
+                e_var += d * d;
             }
-            z_var /= (double)(hi - lo - 1);
-            free(z_sorted);
+            e_var /= (double)(hi - lo - 1);
+            free(e_sorted);
 
-            /* Account for 5% Winsor/trimming variance factor (~0.78 -> divide by 0.78) */
-            if (lo > 0) z_var /= 0.78;
+            /* Account for 5% symmetric trimming variance factor (~0.78 -> divide by 0.78) */
+            if (lo > 0) e_var /= 0.78;
 
             double max_d0 = fmin(60.0, fmax(6.0, 2.5 * df_res));
-            double trig_res = sm_trigamma(0.5 * df_res);
-            double ev = z_var - trig_res;
+            double ev = e_var - mean_trig_res;
             if (ev <= 1e-4) {
                 d0 = max_d0;
             } else {
-                /* Solve trigamma(d0 / 2) = ev; initial approx d0/2 ~ 1 / ev + 0.5 */
+                /* Solve trigamma(d0 / 2) = ev via exact Newton steps with sm_tetragamma */
                 double x = 1.0 / ev + 0.5;
                 for (int it = 0; it < 8; it++) {
                     double f = sm_trigamma(x) - ev;
-                    /* Derivative of trigamma(x) ~ -1/x^2 - 1/x^3 */
-                    double df = -1.0 / (x * x) - 1.0 / (x * x * x);
+                    double df = sm_tetragamma(x);
+                    if (fabs(df) < 1e-15) break;
                     double st = -f / df;
                     if (st < -0.5 * x) st = -0.5 * x;
                     if (st > 2.0 * x) st = 2.0 * x;
                     x += st;
-                    if (fabs(st) < 1e-6 * x) break;
+                    if (fabs(st) < 1e-8 * x) break;
                 }
                 d0 = 2.0 * x;
                 if (d0 < 2.0) d0 = 2.0;
                 if (d0 > max_d0) d0 = max_d0;
             }
-            double log_s02 = z_mean
-                - (sm_digamma(0.5 * df_res) - log(0.5 * df_res))
-                + (sm_digamma(0.5 * d0) - log(0.5 * d0));
+            double half_d0 = 0.5 * d0;
+            double log_s02 = e_mean + sm_digamma(half_d0) - log(half_d0);
             s02 = exp(log_s02);
-            if (s02 < 1.0) s02 = 1.0;
+            if (s02 < 0.05) s02 = 0.05;
             if (s02 > 50.0) s02 = 50.0;
         }
     }
     ctx->d0_out[m] = d0;
     ctx->s02_out[m] = s02;
 
-    double df_tot = d0 + df_res;
     for (int64_t idx = 0; idx < n_expr; idx++) {
         int64_t g = expr_genes[idx];
-        double s2_post = (d0 * s02 + df_res * s2_raw[idx]) / df_tot;
+        double df_g = df_gene[idx];
+        double df_tot = d0 + df_g;
+        double s2_post = (d0 * s02 + df_g * s2_raw[idx]) / df_tot;
         double f_val = delta_dev[idx] / fmax(s2_post, 1e-12);
         fstat_m[g] = f_val;
         pval_m[g] = sm_f_sf(f_val, 1.0, df_tot);
     }
 
+    free(y_buf);
     free(delta_dev);
     free(s2_raw);
-    free(z_log_s2);
+    free(df_gene);
     free(expr_genes);
+    free(act_rows);
+    free(lib_s);
     free(X_m);
     free(X_m0);
-    free(lib_s);
     free(off_s);
 }
 
@@ -1845,22 +2238,38 @@ static void kompot_woodbury_worker(void *vctx, int64_t g, int tid) {
     double norm2 = 0.0;
     for (int l = 0; l < L; l++) norm2 += dt[l] * dt[l];
 
-    if (D <= 0 || D > 64) {
-        ctx->mahal_out[g] = norm2 / t2;
+    if (D <= 0) {
+        double v0 = norm2 / t2;
+        ctx->mahal_out[g] = (isfinite(v0) && v0 > 0.0) ? v0 : 0.0;
         return;
     }
 
+    double M_stack[64 * 64];
+    double rhs_stack[64], sol_stack[64];
+    double *M_sm = M_stack;
+    double *rhs = rhs_stack;
+    double *sol = sol_stack;
+    if (D > 64) {
+        M_sm = (double *)malloc((size_t)(D * D) * sizeof(double));
+        rhs = (double *)malloc((size_t)D * sizeof(double));
+        sol = (double *)malloc((size_t)D * sizeof(double));
+        if (!M_sm || !rhs || !sol) {
+            free(M_sm); free(rhs); free(sol);
+            double v0 = norm2 / t2;
+            ctx->mahal_out[g] = (isfinite(v0) && v0 > 0.0) ? v0 : 0.0;
+            return;
+        }
+    }
+
     /* Form M_small = t2 * I_D + Ut @ Ut^T [D, D] and rhs = Ut @ dt [D] */
-    double M_sm[64 * 64];
-    double rhs[64], sol[64];
     for (int i = 0; i < D; i++) {
-        const double *ui = Ut + i * L;
+        const double *ui = Ut + (int64_t)i * L;
         double r_i = 0.0;
         for (int l = 0; l < L; l++) r_i += ui[l] * dt[l];
         rhs[i] = r_i;
         sol[i] = r_i;
         for (int j = i; j < D; j++) {
-            const double *uj = Ut + j * L;
+            const double *uj = Ut + (int64_t)j * L;
             double dot = 0.0;
             for (int l = 0; l < L; l++) dot += ui[l] * uj[l];
             M_sm[i * D + j] = dot + ((i == j) ? t2 : 0.0);
@@ -1873,8 +2282,11 @@ static void kompot_woodbury_worker(void *vctx, int64_t g, int tid) {
         sm_chol_solve_upper(D, M_sm, sol);
         for (int i = 0; i < D; i++) corr += rhs[i] * sol[i];
     }
+    if (D > 64) {
+        free(M_sm); free(rhs); free(sol);
+    }
     double val = (norm2 - corr) / t2;
-    ctx->mahal_out[g] = (val > 0.0) ? val : 0.0;
+    ctx->mahal_out[g] = (isfinite(val) && val > 0.0) ? val : 0.0;
 }
 
 /* =========================================================================================
@@ -1972,7 +2384,7 @@ static void scvi_layernorm_relu_fwd(
 }
 
 /* LayerNorm + ReLU backward:
- *   dy_relu [B, H] -> dx_raw [B, H], accumulates db_lin [H] (==0 since LN is shift-invariant, kept 0),
+ *   dy_relu [B, H] -> dx_raw [B, H], accumulates db_lin [H] = sum_i dx_raw[i, :],
  *   dln_g [H], dln_b [H]
  */
 static void scvi_layernorm_relu_bwd(
@@ -2006,9 +2418,415 @@ static void scvi_layernorm_relu_bwd(
         float c1 = sum_dxhat * inv_H;
         float c2 = sum_dxhat_xh * inv_H;
         for (int h = 0; h < H; h++) {
-            dx[h] = istd * (dx[h] - c1 - xh[h] * c2);
+            float dxi = istd * (dx[h] - c1 - xh[h] * c2);
+            dx[h] = dxi;
+            db_lin[h] += dxi;
         }
     }
+}
+
+typedef struct {
+    float *enc_in;
+    float *X_mb;
+    float *h1_raw;
+    float *h1_hat;
+    float *h1_istd;
+    float *h1_act;
+    uint8_t *h1_rm;
+    float *z_raw;
+    float *eps_mb;
+    uint8_t *lv_act;
+    float *dec1_in;
+    float *h2_raw;
+    float *h2_hat;
+    float *h2_istd;
+    float *dec2_in;
+    uint8_t *h2_rm;
+    float *logits;
+    float *dlogits;
+    float *ddec2_in;
+    float *dh2_raw;
+    float *ddec1_in;
+    float *dz_raw;
+    float *dh1_act;
+    float *dh1_raw;
+    double *theta_d;
+    double *log_theta_d;
+    double *lgamma_theta_d;
+    double *psi_theta_d;
+    double *dlth_acc;
+    uint8_t *lt_act;
+    double *lut_lg;
+    double *lut_dp;
+} scvi_mb_ws;
+
+static void scvi_free_ws(scvi_mb_ws *ws) {
+    free(ws->enc_in); free(ws->X_mb); free(ws->h1_raw); free(ws->h1_hat);
+    free(ws->h1_istd); free(ws->h1_act); free(ws->h1_rm); free(ws->z_raw);
+    free(ws->eps_mb); free(ws->lv_act); free(ws->dec1_in); free(ws->h2_raw);
+    free(ws->h2_hat); free(ws->h2_istd); free(ws->dec2_in); free(ws->h2_rm);
+    free(ws->logits); free(ws->dlogits); free(ws->ddec2_in); free(ws->dh2_raw);
+    free(ws->ddec1_in); free(ws->dz_raw); free(ws->dh1_act); free(ws->dh1_raw);
+    free(ws->theta_d); free(ws->log_theta_d); free(ws->lgamma_theta_d);
+    free(ws->psi_theta_d); free(ws->dlth_acc); free(ws->lt_act);
+    free(ws->lut_lg); free(ws->lut_dp);
+}
+
+static int scvi_alloc_ws(scvi_mb_ws *ws, const scvi_layout *L, int B_max) {
+    memset(ws, 0, sizeof(*ws));
+    const int G = L->G, H = L->H, d = L->d;
+    ws->enc_in = (float *)malloc((size_t)B_max * L->D_enc * sizeof(float));
+    ws->X_mb = (float *)malloc((size_t)B_max * G * sizeof(float));
+    ws->h1_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->h1_hat = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->h1_istd = (float *)malloc((size_t)B_max * sizeof(float));
+    ws->h1_act = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->h1_rm = (uint8_t *)malloc((size_t)B_max * H * sizeof(uint8_t));
+    ws->z_raw = (float *)malloc((size_t)B_max * (2 * d) * sizeof(float));
+    ws->eps_mb = (float *)malloc((size_t)B_max * d * sizeof(float));
+    ws->lv_act = (uint8_t *)malloc((size_t)B_max * d * sizeof(uint8_t));
+    ws->dec1_in = (float *)malloc((size_t)B_max * L->D_dec1 * sizeof(float));
+    ws->h2_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->h2_hat = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->h2_istd = (float *)malloc((size_t)B_max * sizeof(float));
+    ws->dec2_in = (float *)malloc((size_t)B_max * L->D_dec2 * sizeof(float));
+    ws->h2_rm = (uint8_t *)malloc((size_t)B_max * H * sizeof(uint8_t));
+    ws->logits = (float *)malloc((size_t)B_max * G * sizeof(float));
+    ws->dlogits = (float *)malloc((size_t)B_max * G * sizeof(float));
+    ws->ddec2_in = (float *)malloc((size_t)B_max * L->D_dec2 * sizeof(float));
+    ws->dh2_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->ddec1_in = (float *)malloc((size_t)B_max * L->D_dec1 * sizeof(float));
+    ws->dz_raw = (float *)malloc((size_t)B_max * (2 * d) * sizeof(float));
+    ws->dh1_act = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->dh1_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
+    ws->theta_d = (double *)malloc((size_t)G * sizeof(double));
+    ws->log_theta_d = (double *)malloc((size_t)G * sizeof(double));
+    ws->lgamma_theta_d = (double *)malloc((size_t)G * sizeof(double));
+    ws->psi_theta_d = (double *)malloc((size_t)G * sizeof(double));
+    ws->dlth_acc = (double *)malloc((size_t)G * sizeof(double));
+    ws->lt_act = (uint8_t *)malloc((size_t)G * sizeof(uint8_t));
+    ws->lut_lg = (double *)malloc((size_t)G * 64 * sizeof(double));
+    ws->lut_dp = (double *)malloc((size_t)G * 64 * sizeof(double));
+
+    if (!ws->enc_in || !ws->X_mb || !ws->h1_raw || !ws->h1_hat || !ws->h1_istd ||
+        !ws->h1_act || !ws->h1_rm || !ws->z_raw || !ws->eps_mb || !ws->lv_act ||
+        !ws->dec1_in || !ws->h2_raw || !ws->h2_hat || !ws->h2_istd || !ws->dec2_in ||
+        !ws->h2_rm || !ws->logits || !ws->dlogits || !ws->ddec2_in || !ws->dh2_raw ||
+        !ws->ddec1_in || !ws->dz_raw || !ws->dh1_act || !ws->dh1_raw || !ws->theta_d ||
+        !ws->log_theta_d || !ws->lgamma_theta_d || !ws->psi_theta_d || !ws->dlth_acc ||
+        !ws->lt_act || !ws->lut_lg || !ws->lut_dp) {
+        scvi_free_ws(ws);
+        return -1;
+    }
+    return 0;
+}
+
+/* Exact forward + backward minibatch evaluation returning negative-ELBO loss -(recon_ll - kl)/B
+ * and writing exact analytic gradients d(loss)/d(params) into grad[0..total_params-1].
+ * If eps_override != NULL, uses fixed eps_override[B * d] (for exact finite-difference verification).
+ */
+static double scvi_forward_backward_batch(
+    const scvi_layout *L, int B, const int32_t *mb_rows,
+    const int64_t *indptr, const int32_t *indices, const int32_t *vals,
+    const float *lib_sizes, const int32_t *batch_ids,
+    const float *params, const float *eps_override, sm_rng *rng,
+    scvi_mb_ws *ws, float *grad
+) {
+    const int G = L->G, H = L->H, d = L->d, K_batch = L->K_batch;
+    const float inv_B = 1.0f / (float)B;
+
+    /* 1. Assemble minibatch X_mb [B, G] & enc_in [B, G + K_batch] directly from CSR */
+    memset(ws->X_mb, 0, (size_t)B * G * sizeof(float));
+    memset(ws->enc_in, 0, (size_t)B * L->D_enc * sizeof(float));
+    for (int i = 0; i < B; i++) {
+        int32_t row = mb_rows[i];
+        float *xr = ws->X_mb + (int64_t)i * G;
+        float *er = ws->enc_in + (int64_t)i * L->D_enc;
+        for (int64_t p_idx = indptr[row]; p_idx < indptr[row + 1]; p_idx++) {
+            int32_t col = indices[p_idx];
+            float val = (float)vals[p_idx];
+            xr[col] = val;
+            er[col] = log1pf(val);
+        }
+        if (K_batch > 0) {
+            int b_id = batch_ids[row];
+            if (b_id >= 0 && b_id < K_batch) er[G + b_id] = 2.5f;
+        }
+    }
+
+    /* Cache current gene dispersions theta_g & double-precision <64 lgamma/digamma recurrence LUTs */
+    const float *p_lth = params + L->off_ltheta;
+    for (int g = 0; g < G; g++) {
+        float lt_raw = p_lth[g];
+        uint8_t act = 1;
+        float lt = lt_raw;
+        if (lt_raw < -3.5f) { lt = -3.5f; act = 0; }
+        else if (lt_raw > 6.0f) { lt = 6.0f; act = 0; }
+        ws->lt_act[g] = act;
+        double ltd = (double)lt;
+        double thd = exp(ltd);
+        ws->log_theta_d[g] = ltd;
+        ws->theta_d[g] = thd;
+        ws->lgamma_theta_d[g] = lgamma(thd);
+        ws->psi_theta_d[g] = sm_digamma(thd);
+        ws->dlth_acc[g] = 0.0;
+
+        double *lg_row = ws->lut_lg + (int64_t)g * 64;
+        double *dp_row = ws->lut_dp + (int64_t)g * 64;
+        lg_row[0] = 0.0;
+        dp_row[0] = 0.0;
+        for (int m = 0; m < 63; m++) {
+            double th_m = thd + (double)m;
+            lg_row[m + 1] = lg_row[m] + log(th_m / (double)(m + 1));
+            dp_row[m + 1] = dp_row[m] + (1.0 / th_m);
+        }
+    }
+
+    /* 2. Forward Pass */
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        B, H, L->D_enc, 1.0f, ws->enc_in, L->D_enc, params + L->off_W1, H, 0.0f, ws->h1_raw, H
+    );
+    scvi_layernorm_relu_fwd(
+        B, H, ws->h1_raw, params + L->off_b1, params + L->off_ln1g, params + L->off_ln1b,
+        ws->h1_hat, ws->h1_istd, ws->h1_act, ws->h1_rm
+    );
+
+    /* Latent (mu_z, logvar_z) + Reparameterization + KL */
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        B, 2 * d, H, 1.0f, ws->h1_act, H, params + L->off_W2, 2 * d, 0.0f, ws->z_raw, 2 * d
+    );
+    const float *b2 = params + L->off_b2;
+    memset(ws->dec1_in, 0, (size_t)B * L->D_dec1 * sizeof(float));
+    double mb_kl = 0.0;
+    for (int i = 0; i < B; i++) {
+        float *zr = ws->z_raw + (int64_t)i * (2 * d);
+        float *ep_r = ws->eps_mb + (int64_t)i * d;
+        uint8_t *lva = ws->lv_act + (int64_t)i * d;
+        float *d1 = ws->dec1_in + (int64_t)i * L->D_dec1;
+        for (int k = 0; k < d; k++) {
+            float mu = zr[k] + b2[k];
+            float lv_raw = zr[d + k] + b2[d + k];
+            uint8_t act = 1;
+            float lv = lv_raw;
+            if (lv_raw < -8.0f) { lv = -8.0f; act = 0; }
+            else if (lv_raw > 4.0f) { lv = 4.0f; act = 0; }
+            lva[k] = act;
+            zr[k] = mu;
+            zr[d + k] = lv;
+            float sig = expf(0.5f * lv);
+            float eps = (eps_override != NULL) ? eps_override[(int64_t)i * d + k] : sm_rng_normal_f32(rng);
+            ep_r[k] = eps;
+            d1[k] = mu + sig * eps;
+            mb_kl += 0.5 * ((double)mu * (double)mu + (double)sig * (double)sig - 1.0 - (double)lv);
+        }
+        if (K_batch > 0) {
+            int b_id = batch_ids[mb_rows[i]];
+            if (b_id >= 0 && b_id < K_batch) d1[d + b_id] = 2.5f;
+        }
+    }
+
+    /* Decoder Linear3 + LayerNorm + ReLU -> dec2_in[:, :H], plus batch skip in dec2_in[:, H:] */
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        B, H, L->D_dec1, 1.0f, ws->dec1_in, L->D_dec1, params + L->off_W3, H, 0.0f, ws->h2_raw, H
+    );
+    memset(ws->dec2_in, 0, (size_t)B * L->D_dec2 * sizeof(float));
+    {
+        const float inv_H = 1.0f / (float)H;
+        const float *b3 = params + L->off_b3;
+        const float *ln2g = params + L->off_ln2g;
+        const float *ln2b = params + L->off_ln2b;
+        for (int i = 0; i < B; i++) {
+            const float *xr = ws->h2_raw + (int64_t)i * H;
+            float *xh = ws->h2_hat + (int64_t)i * H;
+            float *d2 = ws->dec2_in + (int64_t)i * L->D_dec2;
+            uint8_t *rm = ws->h2_rm + (int64_t)i * H;
+
+            float mean = 0.0f;
+            for (int h = 0; h < H; h++) mean += (xr[h] + b3[h]);
+            mean *= inv_H;
+            float var = 0.0f;
+            for (int h = 0; h < H; h++) {
+                float df = (xr[h] + b3[h]) - mean;
+                xh[h] = df;
+                var += df * df;
+            }
+            float istd = 1.0f / sqrtf(var * inv_H + 1e-5f);
+            ws->h2_istd[i] = istd;
+            for (int h = 0; h < H; h++) {
+                float nh = xh[h] * istd;
+                xh[h] = nh;
+                float pre = nh * ln2g[h] + ln2b[h];
+                if (pre > 0.0f) { d2[h] = pre; rm[h] = 1; }
+                else { d2[h] = 0.0f; rm[h] = 0; }
+            }
+            if (K_batch > 0) {
+                int b_id = batch_ids[mb_rows[i]];
+                if (b_id >= 0 && b_id < K_batch) d2[H + b_id] = 2.5f;
+            }
+        }
+    }
+
+    /* Decoder Linear4 -> logits [B, G] + Softmax + Exact NB Loss & Analytic Gradients */
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        B, G, L->D_dec2, 1.0f, ws->dec2_in, L->D_dec2, params + L->off_W4, G, 0.0f, ws->logits, G
+    );
+
+    memset(grad, 0, (size_t)L->total_params * sizeof(float));
+    float *db4 = grad + L->off_b4;
+    float *dlth = grad + L->off_ltheta;
+    const float *b4 = params + L->off_b4;
+    double mb_recon_ll = 0.0;
+
+    for (int i = 0; i < B; i++) {
+        int32_t row = mb_rows[i];
+        double lib_i = (double)fmaxf(lib_sizes[row], 1.0f);
+        float *lo_r = ws->logits + (int64_t)i * G;
+        float *dl_r = ws->dlogits + (int64_t)i * G;
+        const float *xr = ws->X_mb + (int64_t)i * G;
+
+        /* Double-precision Softmax per cell so NB log-likelihood & logits gradient have zero float32 drift */
+        double max_lo = -1e300;
+        for (int g = 0; g < G; g++) {
+            double v = (double)lo_r[g] + (double)b4[g];
+            if (v > max_lo) max_lo = v;
+        }
+        double sum_exp = 0.0;
+        for (int g = 0; g < G; g++) {
+            double e = exp(((double)lo_r[g] + (double)b4[g]) - max_lo);
+            lo_r[g] = (float)e; /* temporary unnormalized exp */
+            sum_exp += e;
+        }
+        double inv_sum = 1.0 / sum_exp;
+
+        /* Sparse pass over nonzeros (counts <64 via LUT, counts >=64 via double lgamma/sm_digamma) */
+        for (int64_t p_idx = indptr[row]; p_idx < indptr[row + 1]; p_idx++) {
+            int32_t col = indices[p_idx];
+            int32_t xi = vals[p_idx];
+            if (xi > 0) {
+                double th = ws->theta_d[col];
+                double xd = (double)xi;
+                double rho = (double)lo_r[col] * inv_sum;
+                double mu = fmax(lib_i * rho, 1e-20);
+                double l_tm = log(th + mu);
+                double lg_diff, dpsi;
+                if (xi < 64) {
+                    lg_diff = ws->lut_lg[(int64_t)col * 64 + xi];
+                    dpsi = ws->lut_dp[(int64_t)col * 64 + xi];
+                } else {
+                    lg_diff = lgamma(xd + th) - ws->lgamma_theta_d[col] - lgamma(xd + 1.0);
+                    dpsi = sm_digamma(xd + th) - ws->psi_theta_d[col];
+                }
+                mb_recon_ll += xd * (log(mu) - l_tm) + lg_diff;
+                ws->dlth_acc[col] -= th * dpsi;
+            }
+        }
+
+        double sum_gg = 0.0;
+        for (int g = 0; g < G; g++) {
+            double rho = (double)lo_r[g] * inv_sum;
+            lo_r[g] = (float)rho;
+            double raw_mu = lib_i * rho;
+            double mu = fmax(raw_mu, 1e-20);
+            double th = ws->theta_d[g];
+            double l_tm = log(th + mu);
+            double inv_tm = 1.0 / (th + mu);
+            double x_val = (double)xr[g];
+
+            mb_recon_ll += th * (ws->log_theta_d[g] - l_tm);
+            double gg = (raw_mu > 1e-20) ? (th * (x_val - mu) * inv_tm) : 0.0;
+            dl_r[g] = (float)gg;
+            sum_gg += gg;
+
+            ws->dlth_acc[g] -= th * ((ws->log_theta_d[g] - l_tm) + (mu - x_val) * inv_tm);
+        }
+
+        /* Fused Softmax + NB loss gradient: dL/do_g = inv_B * (rho_g * sum_gg - gg_g) */
+        for (int g = 0; g < G; g++) {
+            float d_og = (float)((double)inv_B * ((double)lo_r[g] * sum_gg - (double)dl_r[g]));
+            dl_r[g] = d_og;
+            db4[g] += d_og;
+        }
+    }
+
+    for (int g = 0; g < G; g++) {
+        dlth[g] = ws->lt_act[g] ? (float)(ws->dlth_acc[g] * (double)inv_B) : 0.0f;
+    }
+
+    /* 3. Backward Pass via Apple Accelerate cblas_sgemm */
+    cblas_sgemm(
+        CblasRowMajor, CblasTrans, CblasNoTrans,
+        L->D_dec2, G, B, 1.0f, ws->dec2_in, L->D_dec2, ws->dlogits, G, 0.0f, grad + L->off_W4, G
+    );
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        B, L->D_dec2, G, 1.0f, ws->dlogits, G, params + L->off_W4, G, 0.0f, ws->ddec2_in, L->D_dec2
+    );
+
+    for (int i = 0; i < B; i++) {
+        memcpy(
+            ws->h2_raw + (int64_t)i * H,
+            ws->ddec2_in + (int64_t)i * L->D_dec2,
+            (size_t)H * sizeof(float)
+        );
+    }
+    scvi_layernorm_relu_bwd(
+        B, H, ws->h2_raw, ws->h2_rm, ws->h2_hat, ws->h2_istd, params + L->off_ln2g,
+        ws->dh2_raw, grad + L->off_b3, grad + L->off_ln2g, grad + L->off_ln2b
+    );
+
+    cblas_sgemm(
+        CblasRowMajor, CblasTrans, CblasNoTrans,
+        L->D_dec1, H, B, 1.0f, ws->dec1_in, L->D_dec1, ws->dh2_raw, H, 0.0f, grad + L->off_W3, H
+    );
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        B, L->D_dec1, H, 1.0f, ws->dh2_raw, H, params + L->off_W3, H, 0.0f, ws->ddec1_in, L->D_dec1
+    );
+
+    float *db2 = grad + L->off_b2;
+    for (int i = 0; i < B; i++) {
+        const float *dz = ws->ddec1_in + (int64_t)i * L->D_dec1;
+        const float *zr = ws->z_raw + (int64_t)i * (2 * d);
+        const float *ep_r = ws->eps_mb + (int64_t)i * d;
+        const uint8_t *lva = ws->lv_act + (int64_t)i * d;
+        float *dzr = ws->dz_raw + (int64_t)i * (2 * d);
+        for (int k = 0; k < d; k++) {
+            float mu = zr[k];
+            float lv = zr[d + k];
+            float sig = expf(0.5f * lv);
+            float d_mu = dz[k] + inv_B * mu;
+            float d_lv = lva[k] ? (dz[k] * 0.5f * sig * ep_r[k] + inv_B * 0.5f * (sig * sig - 1.0f)) : 0.0f;
+            dzr[k] = d_mu;
+            dzr[d + k] = d_lv;
+            db2[k] += d_mu;
+            db2[d + k] += d_lv;
+        }
+    }
+
+    cblas_sgemm(
+        CblasRowMajor, CblasTrans, CblasNoTrans,
+        H, 2 * d, B, 1.0f, ws->h1_act, H, ws->dz_raw, 2 * d, 0.0f, grad + L->off_W2, 2 * d
+    );
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        B, H, 2 * d, 1.0f, ws->dz_raw, 2 * d, params + L->off_W2, 2 * d, 0.0f, ws->dh1_act, H
+    );
+
+    scvi_layernorm_relu_bwd(
+        B, H, ws->dh1_act, ws->h1_rm, ws->h1_hat, ws->h1_istd, params + L->off_ln1g,
+        ws->dh1_raw, grad + L->off_b1, grad + L->off_ln1g, grad + L->off_ln1b
+    );
+
+    cblas_sgemm(
+        CblasRowMajor, CblasTrans, CblasNoTrans,
+        L->D_enc, H, B, 1.0f, ws->enc_in, L->D_enc, ws->dh1_raw, H, 0.0f, grad + L->off_W1, H
+    );
+
+    return -(mb_recon_ll - mb_kl) / (double)B;
 }
 
 static int scvi_train_vae_impl(
@@ -2028,60 +2846,13 @@ static int scvi_train_vae_impl(
     float *adam_m = (float *)calloc((size_t)P_tot, sizeof(float));
     float *adam_v = (float *)calloc((size_t)P_tot, sizeof(float));
     int32_t *perm = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    scvi_mb_ws ws;
 
-    /* Minibatch workspace */
-    float *enc_in = (float *)malloc((size_t)B_max * L.D_enc * sizeof(float));
-    float *X_mb = (float *)malloc((size_t)B_max * G * sizeof(float));
-    float *h1_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
-    float *h1_hat = (float *)malloc((size_t)B_max * H * sizeof(float));
-    float *h1_istd = (float *)malloc((size_t)B_max * sizeof(float));
-    float *h1_act = (float *)malloc((size_t)B_max * H * sizeof(float));
-    uint8_t *h1_rm = (uint8_t *)malloc((size_t)B_max * H * sizeof(uint8_t));
-
-    float *z_raw = (float *)malloc((size_t)B_max * (2 * d) * sizeof(float));
-    float *eps_mb = (float *)malloc((size_t)B_max * d * sizeof(float));
-    float *dec1_in = (float *)malloc((size_t)B_max * L.D_dec1 * sizeof(float));
-
-    float *h2_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
-    float *h2_hat = (float *)malloc((size_t)B_max * H * sizeof(float));
-    float *h2_istd = (float *)malloc((size_t)B_max * sizeof(float));
-    float *dec2_in = (float *)malloc((size_t)B_max * L.D_dec2 * sizeof(float));
-    uint8_t *h2_rm = (uint8_t *)malloc((size_t)B_max * H * sizeof(uint8_t));
-
-    float *logits = (float *)malloc((size_t)B_max * G * sizeof(float));
-    float *dlogits = (float *)malloc((size_t)B_max * G * sizeof(float));
-    float *ddec2_in = (float *)malloc((size_t)B_max * L.D_dec2 * sizeof(float));
-    float *dh2_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
-    float *ddec1_in = (float *)malloc((size_t)B_max * L.D_dec1 * sizeof(float));
-    float *dz_raw = (float *)malloc((size_t)B_max * (2 * d) * sizeof(float));
-    float *dh1_act = (float *)malloc((size_t)B_max * H * sizeof(float));
-    float *dh1_raw = (float *)malloc((size_t)B_max * H * sizeof(float));
-
-    float *theta_g = (float *)malloc((size_t)G * sizeof(float));
-    float *log_theta_g = (float *)malloc((size_t)G * sizeof(float));
-    float *lgamma_theta = (float *)malloc((size_t)G * sizeof(float));
-    float *psi_theta = (float *)malloc((size_t)G * sizeof(float));
-    float *lut_lg = (float *)malloc((size_t)G * 32 * sizeof(float));
-    float *lut_dp = (float *)malloc((size_t)G * 32 * sizeof(float));
-
-    if (!grad || !adam_m || !adam_v || !perm || !enc_in || !X_mb || !h1_raw || !h1_hat ||
-        !h1_istd || !h1_act || !h1_rm || !z_raw || !eps_mb || !dec1_in || !h2_raw || !h2_hat ||
-        !h2_istd || !dec2_in || !h2_rm || !logits || !dlogits || !ddec2_in || !dh2_raw ||
-        !ddec1_in || !dz_raw || !dh1_act || !dh1_raw || !theta_g || !log_theta_g ||
-        !lgamma_theta || !psi_theta || !lut_lg || !lut_dp) {
-        free(grad); free(adam_m); free(adam_v); free(perm); free(enc_in); free(X_mb);
-        free(h1_raw); free(h1_hat); free(h1_istd); free(h1_act); free(h1_rm);
-        free(z_raw); free(eps_mb); free(dec1_in); free(h2_raw); free(h2_hat);
-        free(h2_istd); free(dec2_in); free(h2_rm); free(logits); free(dlogits);
-        free(ddec2_in); free(dh2_raw); free(ddec1_in); free(dz_raw); free(dh1_act); free(dh1_raw);
-        free(theta_g); free(log_theta_g); free(lgamma_theta); free(psi_theta);
-        free(lut_lg); free(lut_dp);
+    if (!grad || !adam_m || !adam_v || !perm || scvi_alloc_ws(&ws, &L, B_max) != 0) {
+        free(grad); free(adam_m); free(adam_v); free(perm);
+        scvi_free_ws(&ws);
         return -1;
     }
-
-    /* Precompute lgamma(k + 1) for k = 0..255 */
-    float lgamma_kp1[256];
-    for (int k = 0; k < 256; k++) lgamma_kp1[k] = lgammaf((float)(k + 1));
 
     sm_rng rng;
     sm_rng_seed(&rng, seed + 1337ULL);
@@ -2108,314 +2879,11 @@ static int scvi_train_vae_impl(
 
         for (int64_t b0 = 0; b0 < N; b0 += B_max) {
             int B = (int)((b0 + B_max <= N) ? B_max : (N - b0));
-            float inv_B = 1.0f / (float)B;
-
-            /* 1. Assemble minibatch X_mb [B, G] & enc_in [B, G + K_batch] directly from CSR */
-            memset(X_mb, 0, (size_t)B * G * sizeof(float));
-            memset(enc_in, 0, (size_t)B * L.D_enc * sizeof(float));
-            for (int i = 0; i < B; i++) {
-                int32_t row = perm[b0 + i];
-                float *xr = X_mb + (int64_t)i * G;
-                float *er = enc_in + (int64_t)i * L.D_enc;
-                for (int64_t p_idx = indptr[row]; p_idx < indptr[row + 1]; p_idx++) {
-                    int32_t col = indices[p_idx];
-                    float val = (float)vals[p_idx];
-                    xr[col] = val;
-                    er[col] = log1pf(val);
-                }
-                if (K_batch > 0) {
-                    int b_id = batch_ids[row];
-                    if (b_id >= 0 && b_id < K_batch) er[G + b_id] = 2.5f;
-                }
-            }
-
-            /* Cache current gene dispersions theta_g & [G, 32] lgamma/digamma recurrence LUTs */
-            const float *p_lth = params + L.off_ltheta;
-            for (int g = 0; g < G; g++) {
-                float lt = p_lth[g];
-                if (lt < -3.5f) lt = -3.5f;
-                if (lt > 6.0f) lt = 6.0f;
-                log_theta_g[g] = lt;
-                float th = expf(lt);
-                theta_g[g] = th;
-                lgamma_theta[g] = 0.0f;
-                psi_theta[g] = 0.0f;
-                float *lg_row = lut_lg + (int64_t)g * 32;
-                float *dp_row = lut_dp + (int64_t)g * 32;
-                lg_row[0] = 0.0f;
-                dp_row[0] = 0.0f;
-                for (int m = 0; m < 31; m++) {
-                    float th_m = th + (float)m;
-                    lg_row[m + 1] = lg_row[m] + logf(th_m / (float)(m + 1));
-                    dp_row[m + 1] = dp_row[m] + (1.0f / th_m);
-                }
-            }
-
-            /* 2. Forward Pass */
-            /* Encoder Linear1 + LayerNorm + ReLU */
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, H, L.D_enc, 1.0f, enc_in, L.D_enc, params + L.off_W1, H, 0.0f, h1_raw, H
+            double mb_loss = scvi_forward_backward_batch(
+                &L, B, perm + b0, indptr, indices, vals, lib_sizes, batch_ids,
+                params, NULL, &rng, &ws, grad
             );
-            scvi_layernorm_relu_fwd(
-                B, H, h1_raw, params + L.off_b1, params + L.off_ln1g, params + L.off_ln1b,
-                h1_hat, h1_istd, h1_act, h1_rm
-            );
-
-            /* Latent (mu_z, logvar_z) + Reparameterization + KL */
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, 2 * d, H, 1.0f, h1_act, H, params + L.off_W2, 2 * d, 0.0f, z_raw, 2 * d
-            );
-            const float *b2 = params + L.off_b2;
-            memset(dec1_in, 0, (size_t)B * L.D_dec1 * sizeof(float));
-            double mb_kl = 0.0;
-            for (int i = 0; i < B; i++) {
-                float *zr = z_raw + (int64_t)i * (2 * d);
-                float *ep_r = eps_mb + (int64_t)i * d;
-                float *d1 = dec1_in + (int64_t)i * L.D_dec1;
-                for (int k = 0; k < d; k++) {
-                    float mu = zr[k] + b2[k];
-                    float lv = zr[d + k] + b2[d + k];
-                    if (lv < -8.0f) lv = -8.0f;
-                    if (lv > 4.0f) lv = 4.0f;
-                    zr[k] = mu;
-                    zr[d + k] = lv;
-                    float sig = expf(0.5f * lv);
-                    float eps = sm_rng_normal_f32(&rng);
-                    ep_r[k] = eps;
-                    d1[k] = mu + sig * eps;
-                    mb_kl += 0.5 * (double)(mu * mu + sig * sig - 1.0f - lv);
-                }
-                if (K_batch > 0) {
-                    int b_id = batch_ids[perm[b0 + i]];
-                    if (b_id >= 0 && b_id < K_batch) d1[d + b_id] = 2.5f;
-                }
-            }
-
-            /* Decoder Linear3 + LayerNorm + ReLU -> dec2_in[:, :H], plus batch skip in dec2_in[:, H:] */
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, H, L.D_dec1, 1.0f, dec1_in, L.D_dec1, params + L.off_W3, H, 0.0f, h2_raw, H
-            );
-            /* Write ReLU output into h1_raw? No, h1_act is needed for dW2! Write into a view or copy into dec2_in */
-            memset(dec2_in, 0, (size_t)B * L.D_dec2 * sizeof(float));
-            {
-                const float inv_H = 1.0f / (float)H;
-                const float *b3 = params + L.off_b3;
-                const float *ln2g = params + L.off_ln2g;
-                const float *ln2b = params + L.off_ln2b;
-                for (int i = 0; i < B; i++) {
-                    const float *xr = h2_raw + (int64_t)i * H;
-                    float *xh = h2_hat + (int64_t)i * H;
-                    float *d2 = dec2_in + (int64_t)i * L.D_dec2;
-                    uint8_t *rm = h2_rm + (int64_t)i * H;
-
-                    float mean = 0.0f;
-                    for (int h = 0; h < H; h++) mean += (xr[h] + b3[h]);
-                    mean *= inv_H;
-                    float var = 0.0f;
-                    for (int h = 0; h < H; h++) {
-                        float df = (xr[h] + b3[h]) - mean;
-                        xh[h] = df;
-                        var += df * df;
-                    }
-                    float istd = 1.0f / sqrtf(var * inv_H + 1e-5f);
-                    h2_istd[i] = istd;
-                    for (int h = 0; h < H; h++) {
-                        float nh = xh[h] * istd;
-                        xh[h] = nh;
-                        float pre = nh * ln2g[h] + ln2b[h];
-                        if (pre > 0.0f) { d2[h] = pre; rm[h] = 1; }
-                        else { d2[h] = 0.0f; rm[h] = 0; }
-                    }
-                    if (K_batch > 0) {
-                        int b_id = batch_ids[perm[b0 + i]];
-                        if (b_id >= 0 && b_id < K_batch) d2[H + b_id] = 2.5f;
-                    }
-                }
-            }
-
-            /* Decoder Linear4 -> logits [B, G] + Softmax + Exact NB Loss & Analytic Gradients */
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, G, L.D_dec2, 1.0f, dec2_in, L.D_dec2, params + L.off_W4, G, 0.0f, logits, G
-            );
-
-            memset(grad, 0, (size_t)P_tot * sizeof(float));
-            float *db4 = grad + L.off_b4;
-            float *dlth = grad + L.off_ltheta;
-            const float *b4 = params + L.off_b4;
-            double mb_recon_ll = 0.0;
-
-            for (int i = 0; i < B; i++) {
-                float *lo_r = logits + (int64_t)i * G;
-                float max_lo = -1e30f;
-                for (int g = 0; g < G; g++) {
-                    float v = lo_r[g] + b4[g];
-                    lo_r[g] = v;
-                    if (v > max_lo) max_lo = v;
-                }
-                for (int g = 0; g < G; g++) lo_r[g] -= max_lo;
-            }
-#ifdef SM_HAS_CBLAS
-            {
-                int n_bg = B * G;
-                vvexpf(logits, logits, &n_bg);
-            }
-#else
-            for (int q = 0; q < B * G; q++) logits[q] = expf(logits[q]);
-#endif
-            /* Normalize Softmax rows and prepare (th + mu) in dlogits for vectorized vvlogf */
-            for (int i = 0; i < B; i++) {
-                int32_t row = perm[b0 + i];
-                float lib_i = fmaxf(lib_sizes[row], 1.0f);
-                float *lo_r = logits + (int64_t)i * G;
-                float *dl_r = dlogits + (int64_t)i * G;
-                float sum_exp = 0.0f;
-                for (int g = 0; g < G; g++) sum_exp += lo_r[g];
-                float inv_sum = 1.0f / sum_exp;
-                for (int g = 0; g < G; g++) {
-                    float rho = lo_r[g] * inv_sum;
-                    lo_r[g] = rho;
-                    dl_r[g] = theta_g[g] + fmaxf(lib_i * rho, 1e-10f);
-                }
-            }
-#ifdef SM_HAS_CBLAS
-            {
-                int n_bg = B * G;
-                vvlogf(dlogits, dlogits, &n_bg);
-            }
-#else
-            for (int q = 0; q < B * G; q++) dlogits[q] = logf(dlogits[q]);
-#endif
-
-            for (int i = 0; i < B; i++) {
-                int32_t row = perm[b0 + i];
-                float lib_i = fmaxf(lib_sizes[row], 1.0f);
-                float *lo_r = logits + (int64_t)i * G;
-                float *dl_r = dlogits + (int64_t)i * G;
-                const float *xr = X_mb + (int64_t)i * G;
-
-                /* First: sparse pass over nonzeros while dl_r[col] STILL holds logf(th + mu)!! */
-                for (int64_t p_idx = indptr[row]; p_idx < indptr[row + 1]; p_idx++) {
-                    int32_t col = indices[p_idx];
-                    int32_t xi = vals[p_idx];
-                    if (xi > 0) {
-                        float th = theta_g[col];
-                        float xf = (float)xi;
-                        float mu = fmaxf(lib_i * lo_r[col], 1e-10f);
-                        float l_tm = dl_r[col];
-                        float lg_diff, dpsi;
-                        if (xi < 32) {
-                            lg_diff = lut_lg[(int64_t)col * 32 + xi];
-                            dpsi = lut_dp[(int64_t)col * 32 + xi];
-                        } else {
-                            float lg_x1 = (xi < 256) ? lgamma_kp1[xi] : lgammaf(xf + 1.0f);
-                            lg_diff = lgammaf(xf + th) - lgammaf(th) - lg_x1;
-                            dpsi = (float)(sm_digamma((double)(xf + th)) - sm_digamma((double)th));
-                        }
-                        mb_recon_ll += (double)(xf * (logf(mu) - l_tm) + lg_diff);
-                        dlth[col] -= inv_B * th * dpsi;
-                    }
-                }
-
-                float sum_gg = 0.0f;
-                for (int g = 0; g < G; g++) {
-                    float rho = lo_r[g];
-                    float mu = fmaxf(lib_i * rho, 1e-10f);
-                    float th = theta_g[g];
-                    float inv_tm = 1.0f / (th + mu);
-                    float x_val = xr[g];
-                    float l_tm = dl_r[g];
-
-                    mb_recon_ll += (double)(th * (log_theta_g[g] - l_tm));
-                    float gg = th * (x_val - mu) * inv_tm;
-                    dl_r[g] = gg;
-                    sum_gg += gg;
-
-                    dlth[g] -= inv_B * th * ((log_theta_g[g] - l_tm) + (mu - x_val) * inv_tm);
-                }
-
-                /* Fused Softmax + NB loss gradient: dL/do_g = inv_B * (rho_g * sum_gg - gg_g) */
-                for (int g = 0; g < G; g++) {
-                    float d_og = inv_B * (lo_r[g] * sum_gg - dl_r[g]);
-                    dl_r[g] = d_og;
-                    db4[g] += d_og;
-                }
-            }
-
-            ep_elbo_sum += (mb_recon_ll - mb_kl);
-
-            /* 3. Backward Pass via Apple Accelerate cblas_sgemm */
-            cblas_sgemm(
-                CblasRowMajor, CblasTrans, CblasNoTrans,
-                L.D_dec2, G, B, 1.0f, dec2_in, L.D_dec2, dlogits, G, 0.0f, grad + L.off_W4, G
-            );
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasTrans,
-                B, L.D_dec2, G, 1.0f, dlogits, G, params + L.off_W4, G, 0.0f, ddec2_in, L.D_dec2
-            );
-
-            for (int i = 0; i < B; i++) {
-                memcpy(
-                    h2_raw + (int64_t)i * H,
-                    ddec2_in + (int64_t)i * L.D_dec2,
-                    (size_t)H * sizeof(float)
-                );
-            }
-            scvi_layernorm_relu_bwd(
-                B, H, h2_raw, h2_rm, h2_hat, h2_istd, params + L.off_ln2g,
-                dh2_raw, grad + L.off_b3, grad + L.off_ln2g, grad + L.off_ln2b
-            );
-
-            cblas_sgemm(
-                CblasRowMajor, CblasTrans, CblasNoTrans,
-                L.D_dec1, H, B, 1.0f, dec1_in, L.D_dec1, dh2_raw, H, 0.0f, grad + L.off_W3, H
-            );
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasTrans,
-                B, L.D_dec1, H, 1.0f, dh2_raw, H, params + L.off_W3, H, 0.0f, ddec1_in, L.D_dec1
-            );
-
-            float *db2 = grad + L.off_b2;
-            for (int i = 0; i < B; i++) {
-                const float *dz = ddec1_in + (int64_t)i * L.D_dec1;
-                const float *zr = z_raw + (int64_t)i * (2 * d);
-                const float *ep_r = eps_mb + (int64_t)i * d;
-                float *dzr = dz_raw + (int64_t)i * (2 * d);
-                for (int k = 0; k < d; k++) {
-                    float mu = zr[k];
-                    float lv = zr[d + k];
-                    float sig = expf(0.5f * lv);
-                    float d_mu = dz[k] + inv_B * mu;
-                    float d_lv = dz[k] * 0.5f * sig * ep_r[k] + inv_B * 0.5f * (sig * sig - 1.0f);
-                    if (lv <= -7.999f || lv >= 3.999f) d_lv = 0.0f;
-                    dzr[k] = d_mu;
-                    dzr[d + k] = d_lv;
-                    db2[k] += d_mu;
-                    db2[d + k] += d_lv;
-                }
-            }
-
-            cblas_sgemm(
-                CblasRowMajor, CblasTrans, CblasNoTrans,
-                H, 2 * d, B, 1.0f, h1_act, H, dz_raw, 2 * d, 0.0f, grad + L.off_W2, 2 * d
-            );
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasTrans,
-                B, H, 2 * d, 1.0f, dz_raw, 2 * d, params + L.off_W2, 2 * d, 0.0f, dh1_act, H
-            );
-
-            scvi_layernorm_relu_bwd(
-                B, H, dh1_act, h1_rm, h1_hat, h1_istd, params + L.off_ln1g,
-                dh1_raw, grad + L.off_b1, grad + L.off_ln1g, grad + L.off_ln1b
-            );
-
-            cblas_sgemm(
-                CblasRowMajor, CblasTrans, CblasNoTrans,
-                L.D_enc, H, B, 1.0f, enc_in, L.D_enc, dh1_raw, H, 0.0f, grad + L.off_W1, H
-            );
+            ep_elbo_sum += -mb_loss * (double)B;
 
             /* 4. Global L2 gradient norm clip (<= 5.0) + AdamW parameter update */
             double gnorm2 = 0.0;
@@ -2478,10 +2946,10 @@ static int scvi_train_vae_impl(
         const float *b2 = params + L.off_b2;
         for (int64_t b0 = 0; b0 < N; b0 += B_max) {
             int B = (int)((b0 + B_max <= N) ? B_max : (N - b0));
-            memset(enc_in, 0, (size_t)B * L.D_enc * sizeof(float));
+            memset(ws.enc_in, 0, (size_t)B * L.D_enc * sizeof(float));
             for (int i = 0; i < B; i++) {
                 int64_t row = b0 + i;
-                float *er = enc_in + (int64_t)i * L.D_enc;
+                float *er = ws.enc_in + (int64_t)i * L.D_enc;
                 for (int64_t p_idx = indptr[row]; p_idx < indptr[row + 1]; p_idx++) {
                     er[indices[p_idx]] = log1pf((float)vals[p_idx]);
                 }
@@ -2492,19 +2960,19 @@ static int scvi_train_vae_impl(
             }
             cblas_sgemm(
                 CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, H, L.D_enc, 1.0f, enc_in, L.D_enc, params + L.off_W1, H, 0.0f, h1_raw, H
+                B, H, L.D_enc, 1.0f, ws.enc_in, L.D_enc, params + L.off_W1, H, 0.0f, ws.h1_raw, H
             );
             scvi_layernorm_relu_fwd(
-                B, H, h1_raw, params + L.off_b1, params + L.off_ln1g, params + L.off_ln1b,
-                h1_hat, h1_istd, h1_act, h1_rm
+                B, H, ws.h1_raw, params + L.off_b1, params + L.off_ln1g, params + L.off_ln1b,
+                ws.h1_hat, ws.h1_istd, ws.h1_act, ws.h1_rm
             );
             cblas_sgemm(
                 CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, 2 * d, H, 1.0f, h1_act, H, params + L.off_W2, 2 * d, 0.0f, z_raw, 2 * d
+                B, 2 * d, H, 1.0f, ws.h1_act, H, params + L.off_W2, 2 * d, 0.0f, ws.z_raw, 2 * d
             );
             for (int i = 0; i < B; i++) {
                 int64_t row = b0 + i;
-                const float *zr = z_raw + (int64_t)i * (2 * d);
+                const float *zr = ws.z_raw + (int64_t)i * (2 * d);
                 for (int k = 0; k < d; k++) {
                     float mu = zr[k] + b2[k];
                     float lv = zr[d + k] + b2[d + k];
@@ -2517,13 +2985,8 @@ static int scvi_train_vae_impl(
         }
     }
 
-    free(grad); free(adam_m); free(adam_v); free(perm); free(enc_in); free(X_mb);
-    free(h1_raw); free(h1_hat); free(h1_istd); free(h1_act); free(h1_rm);
-    free(z_raw); free(eps_mb); free(dec1_in); free(h2_raw); free(h2_hat);
-    free(h2_istd); free(dec2_in); free(h2_rm); free(logits); free(dlogits);
-    free(ddec2_in); free(dh2_raw); free(ddec1_in); free(dz_raw); free(dh1_act); free(dh1_raw);
-    free(theta_g); free(log_theta_g); free(lgamma_theta); free(psi_theta);
-    free(lut_lg); free(lut_dp);
+    free(grad); free(adam_m); free(adam_v); free(perm);
+    scvi_free_ws(&ws);
     return 0;
 }
 
@@ -2708,13 +3171,13 @@ static PyObject *py_sceptre_fit_null_nb(PyObject *self, PyObject *args) {
     long long N, G;
     int p, n_threads;
     unsigned long long col_ptr_u, row_idx_u, vals_u, Z_u;
-    unsigned long long gamma_u, alpha_u, rinv_u, rcorr_u, valid_u;
+    unsigned long long gamma_u, alpha_u, rinv_u, rcorr_u, utot_u, atot_u, valid_u;
 
     if (!PyArg_ParseTuple(
-        args, "LLiKKKKKKKKKi",
+        args, "LLiKKKKKKKKKKKi",
         &N, &G, &p,
         &col_ptr_u, &row_idx_u, &vals_u, &Z_u,
-        &gamma_u, &alpha_u, &rinv_u, &rcorr_u, &valid_u,
+        &gamma_u, &alpha_u, &rinv_u, &rcorr_u, &utot_u, &atot_u, &valid_u,
         &n_threads
     )) {
         return NULL;
@@ -2725,12 +3188,13 @@ static PyObject *py_sceptre_fit_null_nb(PyObject *self, PyObject *args) {
     }
 
     int nt = (n_threads < 1) ? 1 : ((n_threads > 32) ? 32 : n_threads);
+    size_t n_alloc = (size_t)(N > 0 ? N : 1);
     double *tls_mu[32] = {0};
     double *tls_tmp[32] = {0};
     int alloc_ok = 1;
     for (int t = 0; t < nt; t++) {
-        tls_mu[t] = (double *)malloc((size_t)N * sizeof(double));
-        tls_tmp[t] = (double *)malloc((size_t)N * sizeof(double));
+        tls_mu[t] = (double *)malloc(n_alloc * sizeof(double));
+        tls_tmp[t] = (double *)malloc(n_alloc * sizeof(double));
         if (!tls_mu[t] || !tls_tmp[t]) alloc_ok = 0;
     }
     if (!alloc_ok) {
@@ -2750,6 +3214,8 @@ static PyObject *py_sceptre_fit_null_nb(PyObject *self, PyObject *args) {
         .alpha_out = (double *)(uintptr_t)alpha_u,
         .rinv_out = (double *)(uintptr_t)rinv_u,
         .rcorr_out = (double *)(uintptr_t)rcorr_u,
+        .u_tot_out = (double *)(uintptr_t)utot_u,
+        .a_tot_out = (double *)(uintptr_t)atot_u,
         .valid_out = (uint8_t *)(uintptr_t)valid_u,
         .tls_mu = tls_mu,
         .tls_tmp = tls_tmp,
@@ -2880,13 +3346,13 @@ static PyObject *py_sceptre_pack_crt(PyObject *self, PyObject *args) {
     (void)self;
     long long N, n_ntc, guide_offset;
     int P_chunk, p, B, W, pR, low_moi, n_threads;
-    unsigned long long d_ptr_u, d_idx_u, ntc_idx_u, Z_u, Phi_ext_u, mask_u, W_phi_u, seed_u;
+    unsigned long long d_ptr_u, d_idx_u, ntc_idx_u, Z_u, Phi_ext_u, mask_u, W_phi_u, Q_pool_u, pool_sz_u, seed_u;
 
     if (!PyArg_ParseTuple(
-        args, "LiiiiiiKKKLKKKKKLi",
+        args, "LiiiiiiKKKLKKKKKKKLi",
         &N, &P_chunk, &p, &B, &W, &pR, &low_moi,
         &d_ptr_u, &d_idx_u, &ntc_idx_u, &n_ntc,
-        &Z_u, &Phi_ext_u, &mask_u, &W_phi_u,
+        &Z_u, &Phi_ext_u, &mask_u, &W_phi_u, &Q_pool_u, &pool_sz_u,
         &seed_u, &guide_offset, &n_threads
     )) {
         return NULL;
@@ -2908,6 +3374,8 @@ static PyObject *py_sceptre_pack_crt(PyObject *self, PyObject *args) {
         .Phi_ext = (const double *)(uintptr_t)Phi_ext_u,
         .mask_out = (uint64_t *)(uintptr_t)mask_u,
         .W_phi_out = (double *)(uintptr_t)W_phi_u,
+        .Q_pool_out = Q_pool_u ? (double *)(uintptr_t)Q_pool_u : NULL,
+        .pool_sz_out = pool_sz_u ? (int64_t *)(uintptr_t)pool_sz_u : NULL,
         .seed = (uint64_t)seed_u,
         .guide_offset = (int64_t)guide_offset,
     };
@@ -2922,19 +3390,19 @@ static PyObject *py_sceptre_pack_crt(PyObject *self, PyObject *args) {
 static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
     (void)self;
     long long N, G, out_G_stride, guide_offset;
-    int P_chunk, p, B, W, R, fit_sn, is_cis, n_threads;
+    int P_chunk, p, B, W, R, fit_sn, is_cis, low_moi, n_threads;
     unsigned long long col_ptr_u, row_idx_u, vals_u, Z_u;
-    unsigned long long gamma_u, alpha_u, rinv_u, rcorr_u, valid_u, Psi_u;
-    unsigned long long mask_u, W_phi_u;
+    unsigned long long gamma_u, alpha_u, rinv_u, rcorr_u, utot_u, atot_u, valid_u, Psi_u;
+    unsigned long long d_ptr_u, mask_u, W_phi_u, is_ntc_u, Q_pool_u, pool_sz_u;
     unsigned long long pg_ptr_u, pg_loc_u, p_out_u;
     unsigned long long stat_u, pval_u, lfc_u;
 
     if (!PyArg_ParseTuple(
-        args, "LLiiiiiiiKKKKKKKKKKKKKKKKKKLLi",
-        &N, &G, &P_chunk, &p, &B, &W, &R, &fit_sn, &is_cis,
+        args, "LLiiiiiiiiKKKKKKKKKKKKKKKKKKKKKKKKLLi",
+        &N, &G, &P_chunk, &p, &B, &W, &R, &fit_sn, &is_cis, &low_moi,
         &col_ptr_u, &row_idx_u, &vals_u, &Z_u,
-        &gamma_u, &alpha_u, &rinv_u, &rcorr_u, &valid_u, &Psi_u,
-        &mask_u, &W_phi_u,
+        &gamma_u, &alpha_u, &rinv_u, &rcorr_u, &utot_u, &atot_u, &valid_u, &Psi_u,
+        &d_ptr_u, &mask_u, &W_phi_u, &is_ntc_u, &Q_pool_u, &pool_sz_u,
         &pg_ptr_u, &pg_loc_u, &p_out_u,
         &stat_u, &pval_u, &lfc_u,
         &out_G_stride, &guide_offset, &n_threads
@@ -2944,17 +3412,20 @@ static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
 
     int nt = (n_threads < 1) ? 1 : ((n_threads > 32) ? 32 : n_threads);
     int K_pad = P_chunk * W * 64;
+    size_t udpz_sz = (size_t)((P_chunk * p > 0) ? (P_chunk * p) : 1);
     double *tls_term1[32] = {0};
     double *tls_zbuf[32] = {0};
+    double *tls_udpz[32] = {0};
     int alloc_ok = 1;
     for (int t = 0; t < nt; t++) {
-        tls_term1[t] = (double *)malloc((size_t)K_pad * sizeof(double));
+        tls_term1[t] = (double *)malloc((size_t)(K_pad > 0 ? K_pad : 1) * sizeof(double));
         tls_zbuf[t] = (double *)malloc((size_t)(B + 2) * sizeof(double));
-        if (!tls_term1[t] || !tls_zbuf[t]) alloc_ok = 0;
+        tls_udpz[t] = (double *)malloc(udpz_sz * sizeof(double));
+        if (!tls_term1[t] || !tls_zbuf[t] || !tls_udpz[t]) alloc_ok = 0;
     }
     if (!alloc_ok) {
         for (int t = 0; t < nt; t++) {
-            free(tls_term1[t]); free(tls_zbuf[t]);
+            free(tls_term1[t]); free(tls_zbuf[t]); free(tls_udpz[t]);
         }
         return PyErr_NoMemory();
     }
@@ -2971,6 +3442,7 @@ static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
         .W = W,
         .R = R,
         .fit_sn = fit_sn,
+        .low_moi = low_moi,
         .col_ptr = (const int64_t *)(uintptr_t)col_ptr_u,
         .row_idx = (const int32_t *)(uintptr_t)row_idx_u,
         .vals = (const int32_t *)(uintptr_t)vals_u,
@@ -2979,10 +3451,16 @@ static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
         .alpha = (const double *)(uintptr_t)alpha_u,
         .rinv = (const double *)(uintptr_t)rinv_u,
         .rcorr = (const double *)(uintptr_t)rcorr_u,
+        .u_tot = (const double *)(uintptr_t)utot_u,
+        .a_tot = (const double *)(uintptr_t)atot_u,
         .valid = (const uint8_t *)(uintptr_t)valid_u,
         .Psi = (const double *)(uintptr_t)Psi_u,
+        .d_ptr = (const int64_t *)(uintptr_t)d_ptr_u,
         .mask = (const uint64_t *)(uintptr_t)mask_u,
         .W_phi = (const double *)(uintptr_t)W_phi_u,
+        .is_ntc_cell = is_ntc_u ? (const uint8_t *)(uintptr_t)is_ntc_u : NULL,
+        .Q_pool = Q_pool_u ? (const double *)(uintptr_t)Q_pool_u : NULL,
+        .pool_sz = pool_sz_u ? (const int64_t *)(uintptr_t)pool_sz_u : NULL,
         .pair_gene_ptr = is_cis ? (const int64_t *)(uintptr_t)pg_ptr_u : NULL,
         .pair_guide_local = is_cis ? (const int32_t *)(uintptr_t)pg_loc_u : NULL,
         .pair_out_idx = is_cis ? (const int64_t *)(uintptr_t)p_out_u : NULL,
@@ -2993,41 +3471,35 @@ static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
         .guide_offset = (int64_t)guide_offset,
         .tls_term1 = tls_term1,
         .tls_zbuf = tls_zbuf,
+        .tls_udpz = tls_udpz,
     };
 
     Py_BEGIN_ALLOW_THREADS
     if (!is_cis && G >= 16) {
-        /* Batch smooth Term 2 + covariate projections via Apple Accelerate AMX cblas_sgemm
-         * in L2-resident gene slabs (G_blk = 128)!
+        /* Batch smooth Term 2 + covariate projections via Apple Accelerate double-precision cblas_dgemm
+         * in L2-resident gene slabs (G_blk = 128) — zero float32 loss on high-expression genes!
          */
-        int M_sgemm = K_pad * p;
+        int M_dgemm = K_pad * p;
         int G_blk_max = (G < 128) ? (int)G : 128;
-        float *W_f32 = (float *)malloc((size_t)M_sgemm * R * sizeof(float));
-        float *Psi_f32 = (float *)malloc((size_t)G * R * sizeof(float));
-        float *S_blk = (float *)malloc((size_t)M_sgemm * G_blk_max * sizeof(float));
-        if (W_f32 && Psi_f32 && S_blk) {
-            for (int64_t q = 0; q < (int64_t)M_sgemm * R; q++) W_f32[q] = (float)ctx.W_phi[q];
-            for (int64_t q = 0; q < G * R; q++) Psi_f32[q] = (float)ctx.Psi[q];
-
+        double *S_blk = (double *)malloc((size_t)M_dgemm * G_blk_max * sizeof(double));
+        if (S_blk) {
             for (int64_t g0 = 0; g0 < G; g0 += G_blk_max) {
                 int gb = (int)((g0 + G_blk_max <= G) ? G_blk_max : (G - g0));
-                cblas_sgemm(
+                cblas_dgemm(
                     CblasRowMajor, CblasNoTrans, CblasTrans,
-                    M_sgemm, gb, R,
-                    1.0f, W_f32, R, Psi_f32 + g0 * R, R,
-                    0.0f, S_blk, gb
+                    M_dgemm, gb, R,
+                    1.0, ctx.W_phi, R, ctx.Psi + g0 * R, R,
+                    0.0, S_blk, gb
                 );
                 ctx.g_blk_start = g0;
                 ctx.g_blk_cols = gb;
                 ctx.S_blk = S_blk;
                 sm_parallel_for((int64_t)gb, nt, 2, sceptre_crt_eval_worker, &ctx);
             }
+            free(S_blk);
         } else {
             sm_parallel_for((int64_t)G, nt, 4, sceptre_crt_eval_worker, &ctx);
         }
-        free(W_f32);
-        free(Psi_f32);
-        free(S_blk);
     } else {
         sm_parallel_for((int64_t)G, nt, 4, sceptre_crt_eval_worker, &ctx);
     }
@@ -3036,6 +3508,7 @@ static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
     for (int t = 0; t < nt; t++) {
         free(tls_term1[t]);
         free(tls_zbuf[t]);
+        free(tls_udpz[t]);
     }
     Py_RETURN_NONE;
 }
@@ -3199,6 +3672,47 @@ static PyObject *py_scvi_posterior_de(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+static PyObject *py_scvi_loss_and_grad(PyObject *self, PyObject *args) {
+    (void)self;
+    int B, G, H, d, K_batch;
+    unsigned long long mb_rows_u, indptr_u, indices_u, vals_u, lib_u, batch_u, params_u, eps_u, grad_u;
+
+    if (!PyArg_ParseTuple(
+        args, "iiiiiKKKKKKKKK",
+        &B, &G, &H, &d, &K_batch,
+        &mb_rows_u, &indptr_u, &indices_u, &vals_u, &lib_u, &batch_u,
+        &params_u, &eps_u, &grad_u
+    )) {
+        return NULL;
+    }
+
+    scvi_layout L;
+    scvi_init_layout(&L, G, H, d, K_batch);
+    scvi_mb_ws ws;
+    if (scvi_alloc_ws(&ws, &L, B > 0 ? B : 1) != 0) {
+        return PyErr_NoMemory();
+    }
+
+    sm_rng rng;
+    sm_rng_seed(&rng, 42ULL);
+    double loss = scvi_forward_backward_batch(
+        &L, B,
+        (const int32_t *)(uintptr_t)mb_rows_u,
+        (const int64_t *)(uintptr_t)indptr_u,
+        (const int32_t *)(uintptr_t)indices_u,
+        (const int32_t *)(uintptr_t)vals_u,
+        (const float *)(uintptr_t)lib_u,
+        (const int32_t *)(uintptr_t)batch_u,
+        (const float *)(uintptr_t)params_u,
+        (const float *)(uintptr_t)eps_u,
+        &rng,
+        &ws,
+        (float *)(uintptr_t)grad_u
+    );
+    scvi_free_ws(&ws);
+    return PyFloat_FromDouble(loss);
+}
+
 static PyObject *py_special_fns_check(PyObject *self, PyObject *args) {
     (void)self;
     double z, xi, omega, alpha, f_val, df1, df2;
@@ -3221,6 +3735,7 @@ static PyMethodDef c_perturb_nhood_methods[] = {
     {"kompot_mahalanobis_woodbury", py_kompot_mahalanobis_woodbury, METH_VARARGS, "Batched Woodbury GP Mahalanobis"},
     {"scvi_param_count", py_scvi_param_count, METH_VARARGS, "Return flat parameter count for CountVAE"},
     {"scvi_train_vae", py_scvi_train_vae, METH_VARARGS, "Train NB CountVAE with Accelerate cblas_sgemm + AdamW"},
+    {"scvi_loss_and_grad", py_scvi_loss_and_grad, METH_VARARGS, "Single-minibatch CountVAE negative-ELBO loss and exact analytic gradient"},
     {"scvi_posterior_de", py_scvi_posterior_de, METH_VARARGS, "Counterfactual MC decoder posterior DE"},
     {"special_fns_check", py_special_fns_check, METH_VARARGS, "Verify Skew-Normal CDF and F survival accuracy"},
     {NULL, NULL, 0, NULL}

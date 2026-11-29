@@ -479,13 +479,15 @@ def test_sceptre_and_rapid_glm_sscm_containers(sscm_containers_fixture, containe
     assert {"gene_10", "gene_11"}.issubset(set(r2.significant(0.05)["gene"]))
 
 
-@pytest.mark.parametrize("container_kind", ["sscm_matrix", "store", "anndata_x", "anndata_layer"])
+@pytest.mark.parametrize("container_kind", ["sscm_matrix", "store", "lazy_view", "anndata_x", "anndata_layer"])
 def test_milode_kompot_scvi_sscm_containers(sscm_containers_fixture, container_kind):
-    X_sscm, store, _, adata_x, adata_layer, sample_ids, cond, _ = sscm_containers_fixture
+    X_sscm, store, X_lazy, adata_x, adata_layer, sample_ids, cond, _ = sscm_containers_fixture
     if container_kind == "sscm_matrix":
         inp, s_arg, c_arg, layer = X_sscm, sample_ids, cond, None
     elif container_kind == "store":
         inp, s_arg, c_arg, layer = store, sample_ids, cond, None
+    elif container_kind == "lazy_view":
+        inp, s_arg, c_arg, layer = X_lazy, sample_ids, cond, None
     elif container_kind == "anndata_x":
         inp, s_arg, c_arg, layer = adata_x, "donor", "cond", None
     else:
@@ -498,3 +500,438 @@ def test_milode_kompot_scvi_sscm_containers(sscm_containers_fixture, container_k
     assert {"gene_0", "gene_1", "gene_2"}.issubset(set(r_milo.significant(0.05)["gene"]))
     assert {"gene_0", "gene_1", "gene_2"}.issubset(set(r_komp.significant(0.05)["gene"]))
     assert {"gene_0", "gene_1", "gene_2"}.issubset(set(r_scvi.significant(0.05)["gene"]))
+
+
+# =============================================================================
+# 6. Adversarial Mathematical, Statistical, Gradient & View-Indexing Audits
+# =============================================================================
+
+
+def test_scvi_countvae_c11_finite_difference_gradients_and_high_counts():
+    """Gold-standard central finite-difference check of C11 `CountVAE` backprop across all parameter
+    blocks (`W1..W4`, `b1..b4`, `ln1_g`, `ln1_b`, `ln2_g`, `ln2_b`, `log_theta`) with `K_batch > 0`
+    and high counts `>= 64` (`100..2000+` exercising double-precision `lgamma`/`digamma` fallback).
+    """
+    from sscm_methods.de.generative import _init_scvi_params
+
+    c_mod = load_or_build_c_module("_c_perturb_nhood", "c_perturb_nhood.c")
+    rng = np.random.default_rng(777)
+    B_mb, G_v, H_v, d_v, K_b = 12, 7, 10, 4, 3
+
+    mu_v = rng.uniform(1.0, 15.0, size=(B_mb, G_v))
+    mu_v[:, 0] = rng.uniform(90.0, 240.0, size=B_mb)
+    mu_v[:, 1] = rng.uniform(600.0, 1850.0, size=B_mb)
+    X_v = _nb_sscm_from_mu(mu_v, theta=6.0, rng=rng)
+    assert int(X_v.toarray().max()) >= 500
+
+    ip_raw, idx_raw, dat_raw = X_v._tocsr_raw(indptr_i64=True)
+    indptr = np.ascontiguousarray(ip_raw, dtype=np.int64)
+    indices = np.ascontiguousarray(idx_raw, dtype=np.int32)
+    vals = np.ascontiguousarray(dat_raw, dtype=np.int32)
+    lib_f32 = np.ascontiguousarray(X_v.sum(axis=1), dtype=np.float32).reshape(-1)
+    batch_i32 = np.ascontiguousarray(np.arange(B_mb, dtype=np.int32) % K_b, dtype=np.int32)
+    mb_rows = np.ascontiguousarray(np.arange(B_mb, dtype=np.int32), dtype=np.int32)
+    eps_f32 = np.ascontiguousarray(rng.normal(0.0, 1.0, size=(B_mb, d_v)), dtype=np.float32)
+
+    params = _init_scvi_params(G_v, H_v, d_v, K_b, np.asarray(X_v.sum(axis=0)).ravel(), rng)
+    params = np.ascontiguousarray(params + rng.normal(0.0, 0.25, size=len(params)).astype(np.float32), dtype=np.float32)
+    D_enc, D_dec1, D_dec2 = G_v + K_b, d_v + K_b, H_v + K_b
+    # Keep LayerNorm bias away from 0 so ReLU kink is not straddled by +-h
+    params[D_enc * H_v + 2 * H_v : D_enc * H_v + 3 * H_v] = 0.65
+    ln2_b_off = D_enc * H_v + 3 * H_v + H_v * 2 * d_v + 2 * d_v + D_dec1 * H_v + 2 * H_v
+    params[ln2_b_off : ln2_b_off + H_v] = 0.65
+
+    grad_analytic = np.zeros_like(params)
+    grad_tmp = np.zeros_like(params)
+    loss0 = c_mod.scvi_loss_and_grad(
+        B_mb, G_v, H_v, d_v, K_b,
+        mb_rows.ctypes.data, indptr.ctypes.data, indices.ctypes.data, vals.ctypes.data,
+        lib_f32.ctypes.data, batch_i32.ctypes.data, params.ctypes.data, eps_f32.ctypes.data,
+        grad_analytic.ctypes.data,
+    )
+    assert np.isfinite(loss0)
+
+    h = np.float32(2e-3)
+    grad_fd = np.zeros(len(params), dtype=np.float64)
+    for j in range(len(params)):
+        orig = params[j]
+        p_hi = np.float32(orig + h)
+        p_lo = np.float32(orig - h)
+        params[j] = p_hi
+        l_hi = c_mod.scvi_loss_and_grad(
+            B_mb, G_v, H_v, d_v, K_b,
+            mb_rows.ctypes.data, indptr.ctypes.data, indices.ctypes.data, vals.ctypes.data,
+            lib_f32.ctypes.data, batch_i32.ctypes.data, params.ctypes.data, eps_f32.ctypes.data,
+            grad_tmp.ctypes.data,
+        )
+        params[j] = p_lo
+        l_lo = c_mod.scvi_loss_and_grad(
+            B_mb, G_v, H_v, d_v, K_b,
+            mb_rows.ctypes.data, indptr.ctypes.data, indices.ctypes.data, vals.ctypes.data,
+            lib_f32.ctypes.data, batch_i32.ctypes.data, params.ctypes.data, eps_f32.ctypes.data,
+            grad_tmp.ctypes.data,
+        )
+        params[j] = orig
+        grad_fd[j] = (l_hi - l_lo) / (float(p_hi) - float(p_lo))
+
+    overall_rel = np.linalg.norm(grad_analytic.astype(np.float64) - grad_fd) / np.linalg.norm(grad_fd)
+    assert overall_rel < 1e-4, f"Expected overall CountVAE gradient rel_err < 1e-4, got {overall_rel:.3e}"
+
+    blocks = [
+        ("W1", D_enc * H_v, 5e-4),
+        ("b1", H_v, 5e-4),
+        ("ln1_g", H_v, 5e-4),
+        ("ln1_b", H_v, 5e-4),
+        ("W2", H_v * 2 * d_v, 3e-4),
+        ("b2", 2 * d_v, 3e-4),
+        ("W3", D_dec1 * H_v, 3e-4),
+        ("b3", H_v, 5e-4),
+        ("ln2_g", H_v, 2e-4),
+        ("ln2_b", H_v, 2e-4),
+        ("W4", D_dec2 * G_v, 1e-4),
+        ("b4", G_v, 1e-4),
+        ("log_theta", G_v, 1e-5),
+    ]
+    cur = 0
+    for bname, sz, tol in blocks:
+        ga = grad_analytic[cur : cur + sz].astype(np.float64)
+        gn = grad_fd[cur : cur + sz]
+        assert np.linalg.norm(ga) > 1e-3, f"Gradient block {bname} unexpectedly zero!"
+        rel = np.linalg.norm(ga - gn) / max(np.linalg.norm(gn), 1e-8)
+        assert rel < tol, f"Gradient block {bname} rel_err={rel:.3e} exceeded {tol:.1e}"
+        cur += sz
+    assert cur == len(params)
+
+
+def test_sceptre_low_moi_uncontaminated_by_10_knockdown_guides_and_high_counts():
+    """Verify `moi='low'` tests `(guide_p U NTC)` strictly against `NTC` without pooling 10 other
+    guides that knockdown `gene_0` (`100..2000` counts), and check exact `2x -> +1.0` & `0.25x -> -2.0` `log2fc`.
+    """
+    rng = np.random.default_rng(142)
+    N_ntc, N_null, N_act, N_kd = 360, 110, 110, 110
+    N_other = 10 * 90
+    N = N_ntc + N_null + N_act + N_kd + N_other
+    G = 80
+
+    labels = np.array(
+        ["NTC"] * N_ntc
+        + ["guide_null"] * N_null
+        + ["guide_act_2x"] * N_act
+        + ["guide_kd_4x"] * N_kd
+        + [f"other_kd_{k}" for k in range(10) for _ in range(90)],
+        dtype=object,
+    )
+    depth = np.exp(rng.normal(0.0, 0.25, size=(N, 1)))
+    mu = depth * np.full((1, G), 180.0, dtype=np.float64)  # High-expression genes with counts 64..1500+
+    mu[:, 0] *= 2.0  # gene_0 housekeeping ~360 counts/cell
+
+    # 10 other targeting guides strongly knock down gene_0 (0.04x) while guide_null does NOTHING!
+    is_other = np.char.startswith(labels.astype(str), "other_kd_")
+    mu[is_other, 0] *= 0.04
+    # Plant exact 2.0x activation (+1.0 log2fc) and 0.25x knockdown (-2.0 log2fc) on high-count genes
+    mu[labels == "guide_act_2x", 1] *= 2.0
+    mu[labels == "guide_kd_4x", 2] *= 0.25
+
+    X = _nb_sscm_from_mu(mu, theta=10.0, rng=rng)
+    assert int(X.toarray().max()) >= 800
+
+    res = sceptre_crt(X, labels, moi="low", n_resamples=399, seed=42)
+    gn = res.table[res.table["guide"] == "guide_null"].set_index("gene")
+    # If other guides were pooled into control, guide_null on gene_0 would appear ~4x UP with z > 10!
+    assert abs(float(gn.loc["gene_0", "log2fc"])) < 0.20
+    assert abs(float(gn.loc["gene_0", "stat"])) < 2.2
+    assert float(gn.loc["gene_0", "pval"]) > 0.05
+    assert int((bh_adjust(gn["pval"].to_numpy()) <= 0.05).sum()) == 0
+
+    g_act = res.table[res.table["guide"] == "guide_act_2x"].set_index("gene")
+    g_kd = res.table[res.table["guide"] == "guide_kd_4x"].set_index("gene")
+    assert abs(float(g_act.loc["gene_1", "log2fc"]) - 1.0) < 0.22
+    assert abs(float(g_kd.loc["gene_2", "log2fc"]) - (-2.0)) < 0.22
+    assert float(g_act.loc["gene_1", "padj"]) < 1e-6
+    assert float(g_kd.loc["gene_2", "padj"]) < 1e-6
+
+
+def test_sceptre_degenerate_skew_normal_fallback_and_empirical_floor():
+    """Verify degenerate/spike null resamples (`|delta| >= 0.995` or extreme kurtosis) cleanly fall back
+    to Phipson-Smyth `(1 + r) / (B + 1)` and never return `pval == 0.0`.
+    """
+    rng = np.random.default_rng(88)
+    N, G = 400, 16
+    counts = rng.poisson(2.0, size=(N, G)).astype(np.int32)
+    # Gene 0 is ultra-sparse: non-zero in ONLY 2 cells -> discrete spike null distribution!
+    counts[:, 0] = 0
+    counts[0, 0] = 95
+    counts[1, 0] = 80
+    X = sscm.SSCMMatrix(sp.csr_matrix(counts, dtype=np.int32))
+    D = np.zeros((N, 2), dtype=np.int8)
+    D[0, 0] = 1        # 1-cell guide hitting the 1 high-count cell -> maximally spiky null!
+    D[10:30, 1] = 1
+
+    B = 199
+    res_sn = sceptre_crt(X, sp.csc_matrix(D), moi="high", n_resamples=B, fit_skew_normal=True, seed=42)
+    res_emp = sceptre_crt(X, sp.csc_matrix(D), moi="high", n_resamples=B, fit_skew_normal=False, seed=42)
+
+    assert np.all(res_sn.table["pval"] > 0.0) and np.all(res_sn.table["pval"] <= 1.0)
+    assert np.all(res_emp.table["pval"] >= 1.0 / float(B + 1) - 1e-15)
+    # Degenerate spike on (guide_0, gene_0) must reject Skew-Normal extrapolation and match empirical 1/(B+1)
+    p_sn_spike = float(res_sn.table.loc[0, "pval"])
+    p_emp_spike = float(res_emp.table.loc[0, "pval"])
+    assert abs(p_sn_spike - p_emp_spike) < 1e-12
+
+
+def test_rapid_glm_screen_matches_statsmodels_nb_and_edge_cases():
+    """Cross-check `rapid_glm_screen` test statistics & `log2fc` against `statsmodels.api.GLM(NegativeBinomial)`
+    and test edge cases: `0`-cell guide, `1`-cell guide, `nnz=0` gene, and counts `>= 64`.
+    """
+    import statsmodels.api as sm
+    from sscm_methods.de.perturb import _build_perturb_covariates, _prepare_count_matrix
+
+    rng = np.random.default_rng(1234)
+    N, G = 360, 12
+    batch = rng.integers(0, 2, size=N)
+    depth = np.exp(rng.normal(0.0, 0.35, size=N) + 0.35 * batch)
+    base = np.array([3.0, 4.5, 220.0, 480.0, 0.0, 2.0, 2.8, 3.5, 95.0, 160.0, 2.2, 5.0])
+    mu = depth[:, None] * np.exp(0.3 * batch[:, None]) * base[None, :]
+
+    D = np.zeros((N, 4), dtype=np.int8)
+    D[:, 0] = (rng.random(N) < 0.18).astype(np.int8)  # Active guide
+    D[:, 1] = 0                                       # 0-cell guide
+    D[7, 2] = 1                                       # 1-cell guide
+    D[:, 3] = (rng.random(N) < 0.16).astype(np.int8)  # Null guide
+    mu[D[:, 0] == 1, 0] *= 2.6
+    mu[D[:, 0] == 1, 2] *= 0.28  # High-count knockdown
+
+    X = _nb_sscm_from_mu(mu, theta=6.0, rng=rng)
+    X_arr = X.toarray()
+    X_arr[:, 4] = 0  # Guarantee exact nnz = 0 all-zero gene!
+    X = sscm.SSCMMatrix(sp.csr_matrix(X_arr, dtype=np.int32))
+    assert int(X_arr.max()) >= 400
+
+    cov_df = pd.DataFrame({"batch": np.where(batch == 1, "B1", "B0")})
+    res = rapid_glm_screen(X, sp.csc_matrix(D), covariates=cov_df, n_perms=299, seed=42)
+    alpha_nb = sceptre_crt(X, sp.csc_matrix(D), covariates=cov_df, n_resamples=49, seed=42).extra["alpha_nb"]
+
+    assert np.all(np.isfinite(res.table["stat"])) and np.all(np.isfinite(res.table["pval"]))
+    assert np.all((res.table["pval"] > 0.0) & (res.table["pval"] <= 1.0))
+
+    # Edge cases: 0-cell guide_1 and all-zero gene_4
+    g1_rows = res.table[res.table["guide"] == "guide_1"]
+    assert np.all(g1_rows["stat"] == 0.0) and np.all(g1_rows["pval"] == 1.0) and np.all(g1_rows["log2fc"] == 0.0)
+    z_gene_rows = res.table[res.table["gene"] == "gene_4"]
+    assert np.all(z_gene_rows["stat"] == 0.0) and np.all(z_gene_rows["pval"] == 1.0) and np.all(z_gene_rows["log2fc"] == 0.0)
+    # 1-cell guide_2 must produce finite statistics and valid p-values >= 1/(B+1)
+    g2_rows = res.table[res.table["guide"] == "guide_2"]
+    assert np.all(np.isfinite(g2_rows["stat"])) and np.all(g2_rows["pval"] >= 1.0 / 300.0 - 1e-15)
+
+    # Cross-check guide_0 against statsmodels GLM NegativeBinomial
+    pm = _prepare_count_matrix(X)
+    Z = _build_perturb_covariates(pm, cov_df)
+    g0_tbl = res.table[res.table["guide"] == "guide_0"].set_index("gene")
+    sm_z, rg_z, sm_lfc, rg_lfc = [], [], [], []
+    for g_idx in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11]:
+        exog = np.column_stack([Z, D[:, 0].astype(np.float64)])
+        fit_sm = sm.GLM(X_arr[:, g_idx], exog, family=sm.families.NegativeBinomial(alpha=float(alpha_nb[g_idx]))).fit()
+        sm_z.append(float(fit_sm.tvalues[-1]))
+        rg_z.append(float(g0_tbl.loc[f"gene_{g_idx}", "stat"]))
+        sm_lfc.append(float(fit_sm.params[-1] / np.log(2.0)))
+        rg_lfc.append(float(g0_tbl.loc[f"gene_{g_idx}", "log2fc"]))
+
+    assert float(np.corrcoef(sm_z, rg_z)[0, 1]) > 0.96
+    assert float(np.corrcoef(sm_lfc, rg_lfc)[0, 1]) > 0.995
+    assert float(np.max(np.abs(np.asarray(sm_lfc) - np.asarray(rg_lfc)))) < 0.20
+
+
+def test_milode_zero_cell_donors_and_unidentifiable_batch_in_nhood():
+    """Verify `milode` cleanly drops `0`-cell and `< min_cells_per_sample` donors per neighborhood AND
+    drops unidentifiable batch covariates when an entire batch has `0` cells in that neighborhood,
+    matching an exact subsetted QLF fit to machine precision (`< 1e-12`).
+    """
+    rng = np.random.default_rng(4321)
+    N, G, D = 720, 48, 8
+    samp = np.repeat(np.arange(D), N // D)
+    cond = (samp >= 4).astype(int)
+    batch = np.array(["B0", "B0", "B1", "B1", "B0", "B0", "B1", "B1"])[samp]
+
+    mu = rng.uniform(1.5, 5.0, size=(N, G))
+    mu[:, 0] = 320.0  # High-count housekeeping gene (>= 64)
+    in_b0 = np.isin(samp, [0, 1, 4, 5])
+    mu[in_b0 & (cond == 1), 0:3] *= 3.5
+
+    X = _nb_sscm_from_mu(mu, theta=12.0, rng=rng)
+    H = np.zeros((N, 2), dtype=np.float64)
+    H[in_b0, 0] = 1.0  # Donors 2, 3, 6, 7 (all of batch B1!) have 0 cells in nhood 0
+    # Add 1 stray cell from donor 2 (< min_cells_per_sample=3) to also test min_cells_per_sample filtering
+    d2_first = int(np.flatnonzero(samp == 2)[0])
+    H[d2_first, 0] = 1.0
+    H[:, 1] = 1.0
+
+    res = milode(X, samp, cond, covariates=batch, nhood_matrix=sp.csc_matrix(H), min_cells_per_sample=3, seed=42)
+    nh0 = res.table[res.table["nhood"] == 0].set_index("gene")
+    assert int(nh0["pval"].notna().sum()) == G
+    assert float(res.extra["eb_s02"][0]) < 1.0  # Unclamped low-dispersion EB prior works cleanly
+
+    for tg in ("gene_0", "gene_1", "gene_2"):
+        assert float(nh0.loc[tg, "padj"]) < 1e-4
+        assert abs(float(nh0.loc[tg, "log2fc"]) - np.log2(3.5)) < 0.35
+
+    # Exact subset reference on the 4 active B0 donors without the collinear batch column
+    res_ref = milode(
+        X[in_b0],
+        samp[in_b0],
+        cond[in_b0],
+        covariates=None,
+        nhood_matrix=sp.csc_matrix(np.ones((int(in_b0.sum()), 1), dtype=np.float64)),
+        min_cells_per_sample=3,
+        seed=42,
+    )
+    ref_tbl = res_ref.table.set_index("gene")
+    np.testing.assert_allclose(nh0["log2fc"], ref_tbl["log2fc"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nh0["stat"], ref_tbl["stat"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nh0["pval"], ref_tbl["pval"], rtol=1e-12, atol=1e-12)
+
+
+def test_kompot_de_d10_strong_donor_batch_null_calibration_and_bounds():
+    """Verify `kompot_de` with `sample_ids` Woodbury replicate covariance prevents false positives when
+    condition is randomly assigned across `D=10` donors with strong donor batch effects, while enforcing
+    `mahalanobis >= 0` and Satterthwaite `1 <= df <= n_landmarks`.
+    """
+    rng = np.random.default_rng(909)
+    D, n_per_d, G = 10, 120, 90
+    N = D * n_per_d
+    samp = np.repeat(np.arange(D), n_per_d)
+    donor_cond = np.array([0] * 5 + [1] * 5)
+    rng.shuffle(donor_cond)
+    cond = donor_cond[samp]
+
+    z = rng.normal(0.0, 1.0, size=(N, 4)) + rng.normal(0.0, 0.70, size=(D, 4))[samp]
+    donor_fx = np.exp(rng.normal(0.0, 0.85, size=(D, G)))
+    mu = np.exp(0.3 * z[:, [0]]) * rng.uniform(0.5, 3.0, size=(1, G)) * donor_fx[samp]
+    X_arr = _nb_sscm_from_mu(mu, theta=3.5, rng=rng).toarray()
+    X_arr[:, -1] = 0  # Include an all-zero gene to check mahalanobis >= 0 on silent features too
+    X = sscm.SSCMMatrix(sp.csr_matrix(X_arr, dtype=np.int32))
+
+    n_lm = 64
+    res_naive = kompot_de(X, cond, latent=z, sample_ids=None, n_landmarks=n_lm, seed=42)
+    res_wood = kompot_de(X, cond, latent=z, sample_ids=samp, n_landmarks=n_lm, seed=42)
+
+    assert len(res_naive.significant(0.05)) >= 25
+    assert len(res_wood.significant(0.05)) == 0
+    assert float((res_wood.table["pval"].dropna() <= 0.05).mean()) <= 0.08
+
+    assert np.all(res_wood.table["mahalanobis"].to_numpy() >= 0.0)
+    df_s = float(res_wood.extra["df_satterthwaite"])
+    assert 1.0 <= df_s <= float(n_lm)
+    dfn_vec = res_wood.extra["df_satterthwaite_per_gene"]
+    assert np.all((dfn_vec >= 1.0) & (dfn_vec <= float(n_lm)))
+
+
+def test_all_methods_log2fc_sign_consistency():
+    """Assert `log2fc` sign matches identically (`cond=1 / 'stim'` vs `cond=0 / 'ctrl'`) across all 5 methods."""
+    rng = np.random.default_rng(616)
+    N, G = 480, 48
+    samp = np.tile(np.arange(6), N // 6)
+    cond_int = (samp >= 3).astype(int)
+    guides = np.where(cond_int == 1, "g_stim", "NTC")
+
+    mu = np.full((N, G), 15.0, dtype=np.float64)
+    # Shared cell-state manifold across both conditions + balanced condition shift (zero net UMI & cell_nnz shift)
+    mu[:240, 20:32] = 45.0
+    mu[240:, 32:44] = 45.0
+    mu[cond_int == 1, 0:4] = 45.0   # 3.0x UP (+1.585)
+    mu[cond_int == 1, 4:16] = 5.0   # 0.333x DOWN (-1.585)
+    X = _nb_sscm_from_mu(mu, theta=8.0, rng=rng)
+
+    z_shared = rng.normal(0.0, 1.0, size=(N, 4))
+    r_sc = sceptre_crt(X, guides, moi="low", n_resamples=99, seed=42).table.set_index("gene")
+    r_rg = rapid_glm_screen(X, guides, n_perms=99, seed=42).table.set_index("gene")
+    r_mi = milode(X, samp, cond_int, latent=z_shared, k=20, prop=0.15, seed=42).extra["gene_summary"].set_index("gene")
+    r_ko = kompot_de(X, cond_int, latent=z_shared, sample_ids=samp, n_landmarks=32, seed=42).table.set_index("gene")
+    r_sv = scvi_de(X, cond_int, n_epochs=28, n_mc_samples=300, seed=42).table.set_index("gene")
+
+    for name, lfc_up, lfc_dn in [
+        ("sceptre_crt", r_sc.loc["gene_0", "log2fc"], r_sc.loc["gene_4", "log2fc"]),
+        ("rapid_glm_screen", r_rg.loc["gene_0", "log2fc"], r_rg.loc["gene_4", "log2fc"]),
+        ("milode", r_mi.loc["gene_0", "peak_log2fc"], r_mi.loc["gene_4", "peak_log2fc"]),
+        ("kompot_de", r_ko.loc["gene_0", "log2fc"], r_ko.loc["gene_4", "log2fc"]),
+        ("scvi_de", r_sv.loc["gene_0", "log2fc"], r_sv.loc["gene_4", "log2fc"]),
+    ]:
+        assert float(lfc_up) > 0.8, f"{name} expected positive log2fc on gene_0, got {lfc_up}"
+        assert float(lfc_dn) < -0.8, f"{name} expected negative log2fc on gene_4, got {lfc_dn}"
+
+
+def test_sscm_sliced_transposed_lazy_views_want_mask_and_thread_determinism():
+    """Verify non-contiguous row/col views `X[row_idx, :][:, col_idx]` (including `cis` `want_mask` on
+    multi-tile column-sliced `SSCMMatrix` and duplicate `cis_pairs`), transposed `X.T`, lazy `log1p` views,
+    sliced `AnnData` `.layers['counts']`, and `n_threads=1` vs `n_threads=8` determinism!
+    """
+    rng = np.random.default_rng(555)
+    N_full, G_full = 360, 220
+    csr_full = sp.random(N_full, G_full, density=0.20, format="csr", random_state=rng)
+    csr_full.data = rng.integers(1, 110, size=csr_full.nnz, dtype=np.int32)
+    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32, max_tile_cols=32)
+
+    row_idx = np.array([i for i in range(N_full) if (i % 3 != 1)], dtype=np.int64)[::-1]
+    col_idx = np.array([3, 190, 45, 205, 12, 140, 88, 215, 7, 101, 64, 177, 29, 199, 51, 95], dtype=np.int64)
+
+    X_view = X_full[row_idx, :][:, col_idx]
+    csr_sub = csr_full[row_idx, :][:, col_idx].tocsr()
+    X_compact = sscm.SSCMMatrix(csr_sub, dtype=np.int32)
+    X_trans = sscm.SSCMMatrix(csr_sub.T.tocsr(), dtype=np.int32).T
+    X_lazy = np.log1p(X_view.astype(np.float64))
+
+    N_sub = len(row_idx)
+    samp = np.arange(N_sub) % 6
+    cond = (samp >= 3).astype(int)
+    guides = np.where(np.arange(N_sub) < 45, "g0", np.where(np.arange(N_sub) < 90, "g1", "NTC"))
+
+    # Duplicate cis pair ("g0", "gene_0") included deliberately to test deduplication!
+    cis_list = [("g0", "gene_0"), ("g1", "gene_5"), ("g0", "gene_12"), ("g0", "gene_0")]
+    ref_sc = sceptre_crt(X_compact, guides, pairs="cis", cis_pairs=cis_list, moi="low", n_resamples=149, seed=42)
+    np.testing.assert_allclose(ref_sc.table.loc[0, ["log2fc", "stat", "pval"]].to_numpy(float),
+                               ref_sc.table.loc[3, ["log2fc", "stat", "pval"]].to_numpy(float), rtol=0, atol=1e-14)
+    ref_rg = rapid_glm_screen(X_compact, guides, n_perms=149, seed=42)
+    ref_mi = milode(X_compact, samp, cond, k=12, prop=0.15, seed=42)
+    ref_ko = kompot_de(X_compact, cond, sample_ids=samp, n_landmarks=32, seed=42)
+    ref_sv = scvi_de(X_compact, cond, n_epochs=6, n_mc_samples=80, seed=42)
+
+    for mat_v in (X_view, X_trans, X_lazy):
+        r_sc = sceptre_crt(mat_v, guides, pairs="cis", cis_pairs=cis_list, moi="low", n_resamples=149, seed=42)
+        np.testing.assert_allclose(r_sc.table[["log2fc", "stat", "pval"]], ref_sc.table[["log2fc", "stat", "pval"]], rtol=1e-11, atol=1e-12)
+
+        r_rg = rapid_glm_screen(mat_v, guides, n_perms=149, seed=42)
+        np.testing.assert_allclose(r_rg.table[["log2fc", "stat", "pval"]], ref_rg.table[["log2fc", "stat", "pval"]], rtol=1e-11, atol=1e-12)
+
+        r_mi = milode(mat_v, samp, cond, k=12, prop=0.15, seed=42)
+        np.testing.assert_allclose(r_mi.table[["log2fc", "stat", "pval"]], ref_mi.table[["log2fc", "stat", "pval"]], rtol=1e-11, atol=1e-12)
+
+        r_ko = kompot_de(mat_v, cond, sample_ids=samp, n_landmarks=32, seed=42)
+        np.testing.assert_allclose(r_ko.table[["log2fc", "stat", "pval"]], ref_ko.table[["log2fc", "stat", "pval"]], rtol=1e-11, atol=1e-12)
+
+        r_sv = scvi_de(mat_v, cond, n_epochs=6, n_mc_samples=80, seed=42)
+        np.testing.assert_allclose(r_sv.table[["log2fc", "stat", "pval"]], ref_sv.table[["log2fc", "stat", "pval"]], rtol=1e-6, atol=1e-6)
+
+    # Sliced AnnData with lazy .X and raw .layers['counts']
+    adata_sub = ad.AnnData(
+        X=np.log1p(X_full.astype(np.float64)),
+        layers={"counts": X_full},
+        obs=pd.DataFrame({"s": np.arange(N_full) % 6}, index=[f"c{i}" for i in range(N_full)]),
+        var=pd.DataFrame(index=[f"gene_{j}" for j in range(G_full)]),
+    )[row_idx, col_idx]
+    cis_ad = [("g0", f"gene_{col_idx[0]}"), ("g1", f"gene_{col_idx[5]}"), ("g0", f"gene_{col_idx[12]}"), ("g0", f"gene_{col_idx[0]}")]
+    r_ad = sceptre_crt(adata_sub, guides, pairs="cis", cis_pairs=cis_ad, moi="low", n_resamples=149, seed=42)
+    np.testing.assert_allclose(r_ad.table[["log2fc", "stat", "pval"]], ref_sc.table[["log2fc", "stat", "pval"]], rtol=1e-11, atol=1e-12)
+
+    # Thread determinism: n_threads=1 vs n_threads=8
+    for fn_call in (
+        lambda nt: sceptre_crt(X_compact, guides, pairs="cis", cis_pairs=cis_list, moi="low", n_resamples=149, seed=42, n_threads=nt),
+        lambda nt: rapid_glm_screen(X_compact, guides, n_perms=149, seed=42, n_threads=nt),
+        lambda nt: milode(X_compact, samp, cond, k=12, prop=0.15, seed=42, n_threads=nt),
+        lambda nt: kompot_de(X_compact, cond, sample_ids=samp, n_landmarks=32, seed=42, n_threads=nt),
+        lambda nt: scvi_de(X_compact, cond, n_epochs=6, n_mc_samples=80, seed=42, n_threads=nt),
+    ):
+        np.testing.assert_allclose(
+            fn_call(1).table[["log2fc", "stat", "pval"]],
+            fn_call(8).table[["log2fc", "stat", "pval"]],
+            rtol=1e-12,
+            atol=1e-12,
+        )
