@@ -100,13 +100,100 @@ static inline void sm_sgemm(
 #endif
 }
 
+static inline void sm_dgemm(
+    sm_trans_t trans_a,
+    sm_trans_t trans_b,
+    int M,
+    int N,
+    int K,
+    double alpha,
+    const double *A,
+    int lda,
+    const double *B,
+    int ldb,
+    double beta,
+    double *C,
+    int ldc
+) {
+    if (M <= 0 || N <= 0) return;
+    if (K <= 0 || alpha == 0.0) {
+        if (beta == 0.0) {
+            for (int i = 0; i < M; i++) {
+                memset(C + (size_t)i * ldc, 0, (size_t)N * sizeof(double));
+            }
+        } else if (beta != 1.0) {
+            for (int i = 0; i < M; i++) {
+                double *ci = C + (size_t)i * ldc;
+                for (int j = 0; j < N; j++) ci[j] *= beta;
+            }
+        }
+        return;
+    }
+#if defined(SM_HAS_CBLAS)
+    cblas_dgemm(
+        CblasRowMajor,
+        trans_a == SM_TRANS ? CblasTrans : CblasNoTrans,
+        trans_b == SM_TRANS ? CblasTrans : CblasNoTrans,
+        M, N, K,
+        alpha, A, lda, B, ldb, beta, C, ldc
+    );
+#else
+    if (beta == 0.0) {
+        for (int i = 0; i < M; i++) memset(C + (size_t)i * ldc, 0, (size_t)N * sizeof(double));
+    } else if (beta != 1.0) {
+        for (int i = 0; i < M; i++) {
+            for (int j = 0; j < N; j++) C[(size_t)i * ldc + j] *= beta;
+        }
+    }
+    if (trans_a == SM_NO_TRANS && trans_b == SM_NO_TRANS) {
+        for (int i = 0; i < M; i++) {
+            double *ci = C + (size_t)i * ldc;
+            for (int p = 0; p < K; p++) {
+                double aip = alpha * A[(size_t)i * lda + p];
+                const double *bp = B + (size_t)p * ldb;
+                for (int j = 0; j < N; j++) ci[j] += aip * bp[j];
+            }
+        }
+    } else if (trans_a == SM_NO_TRANS && trans_b == SM_TRANS) {
+        for (int i = 0; i < M; i++) {
+            const double *ai = A + (size_t)i * lda;
+            double *ci = C + (size_t)i * ldc;
+            for (int j = 0; j < N; j++) {
+                const double *bj = B + (size_t)j * ldb;
+                double s = 0.0;
+                for (int p = 0; p < K; p++) s += ai[p] * bj[p];
+                ci[j] += alpha * s;
+            }
+        }
+    } else if (trans_a == SM_TRANS && trans_b == SM_NO_TRANS) {
+        for (int p = 0; p < K; p++) {
+            const double *ap = A + (size_t)p * lda;
+            const double *bp = B + (size_t)p * ldb;
+            for (int i = 0; i < M; i++) {
+                double aip = alpha * ap[i];
+                double *ci = C + (size_t)i * ldc;
+                for (int j = 0; j < N; j++) ci[j] += aip * bp[j];
+            }
+        }
+    } else {
+        for (int i = 0; i < M; i++) {
+            for (int j = 0; j < N; j++) {
+                double s = 0.0;
+                for (int p = 0; p < K; p++) s += A[(size_t)p * lda + i] * B[(size_t)j * ldb + p];
+                C[(size_t)i * ldc + j] += alpha * s;
+            }
+        }
+    }
+#endif
+}
+
 /* ========================================================================================================
  * 1. Tiled BLAS Top-k Euclidean kNN (`knn_euclidean_f32`)
- *    Uses 512-row x 4096-col `cblas_sgemm` tiles + multi-threaded top-(k+24) candidate filter + exact
- *    float64 squared-distance refinement for deterministic, rounding-artifact-free kNN at BLAS speed.
+ *    Uses column-centered `float64` `cblas_dgemm` lower-bound filtering + on-the-fly exact `float64`
+ *    squared-distance `(xi[d] - xj[d])^2` max-heap updates for 100% rounding-artifact-free, tie-exact kNN.
  * ======================================================================================================== */
 
-static inline void maxheap_sift_down(float *d, int32_t *ix, int k, int pos) {
+static inline void maxheap_sift_down_f64(double *d, int32_t *ix, int k, int pos) {
     for (;;) {
         int l = 2 * pos + 1;
         if (l >= k) break;
@@ -116,7 +203,7 @@ static inline void maxheap_sift_down(float *d, int32_t *ix, int k, int pos) {
             best = r;
         }
         if (d[best] > d[pos] || (d[best] == d[pos] && ix[best] > ix[pos])) {
-            float td = d[pos]; d[pos] = d[best]; d[best] = td;
+            double td = d[pos]; d[pos] = d[best]; d[best] = td;
             int32_t ti = ix[pos]; ix[pos] = ix[best]; ix[best] = ti;
             pos = best;
         } else {
@@ -126,92 +213,16 @@ static inline void maxheap_sift_down(float *d, int32_t *ix, int k, int pos) {
 }
 
 typedef struct {
-    const float *X;
-    const int32_t *cand_idx;
-    int32_t *out_idx;
-    float *out_d2;
-    int D;
-    int r0;
-    int k;
-    int k_cand;
-} knn_refine_ctx;
-
-static void knn_refine_worker(void *vctx, int64_t m_local, int tid) {
-    (void)tid;
-    knn_refine_ctx *ctx = (knn_refine_ctx *)vctx;
-    const int i = ctx->r0 + (int)m_local;
-    const int D = ctx->D;
-    const int k = ctx->k;
-    const int kc = ctx->k_cand;
-    const float *xi = ctx->X + (size_t)i * D;
-    const int32_t *ci = ctx->cand_idx + (size_t)m_local * kc;
-
-    double exact_d2_stack[128];
-    int32_t exact_ix_stack[128];
-    double *ed = kc <= 128 ? exact_d2_stack : (double *)malloc((size_t)kc * sizeof(double));
-    int32_t *ei = kc <= 128 ? exact_ix_stack : (int32_t *)malloc((size_t)kc * sizeof(int32_t));
-    if (!ed || !ei) {
-        if (kc > 128) { free(ed); free(ei); }
-        return;
-    }
-
-    int valid = 0;
-    for (int u = 0; u < kc; u++) {
-        int32_t j = ci[u];
-        if (j < 0) continue;
-        const float *xj = ctx->X + (size_t)j * D;
-        double s = 0.0;
-        for (int d = 0; d < D; d++) {
-            double diff = (double)xi[d] - (double)xj[d];
-            s += diff * diff;
-        }
-        ed[valid] = s;
-        ei[valid] = j;
-        valid++;
-    }
-
-    /* Insertion sort valid <= k + 24 candidates by (exact_d2, j) ascending */
-    for (int a = 1; a < valid; a++) {
-        double vd = ed[a];
-        int32_t vi = ei[a];
-        int b = a - 1;
-        while (b >= 0 && (ed[b] > vd || (ed[b] == vd && ei[b] > vi))) {
-            ed[b + 1] = ed[b];
-            ei[b + 1] = ei[b];
-            b--;
-        }
-        ed[b + 1] = vd;
-        ei[b + 1] = vi;
-    }
-
-    int32_t *oi = ctx->out_idx + (size_t)i * k;
-    float *od = ctx->out_d2 + (size_t)i * k;
-    int take = valid < k ? valid : k;
-    for (int u = 0; u < take; u++) {
-        oi[u] = ei[u];
-        od[u] = (float)ed[u];
-    }
-    for (int u = take; u < k; u++) {
-        oi[u] = 0;
-        od[u] = 0.0f;
-    }
-
-    if (kc > 128) {
-        free(ed);
-        free(ei);
-    }
-}
-
-typedef struct {
-    const float *X;
-    const float *norms;
+    const float *X_orig;
+    const double *X64;
+    const double *norms;
     int32_t *out_idx;
     float *out_d2;
     int N;
     int D;
     int k;
-    int k_cand;
     int tile_m;
+    _Atomic int alloc_err;
 } knn_full_tile_ctx;
 
 static void knn_full_tile_worker(void *vctx, int64_t tile_id, int tid) {
@@ -220,53 +231,67 @@ static void knn_full_tile_worker(void *vctx, int64_t tile_id, int tid) {
     const int N = ctx->N;
     const int D = ctx->D;
     const int k = ctx->k;
-    const int kc = ctx->k_cand;
     const int r0 = (int)tile_id * ctx->tile_m;
     if (r0 >= N) return;
     const int cur_m = (r0 + ctx->tile_m <= N) ? ctx->tile_m : (N - r0);
-    const int TILE_N = 2048;
+    const int TILE_N = 1024;
     const int eff_n = N < TILE_N ? N : TILE_N;
 
-    float *G_tile = (float *)malloc((size_t)cur_m * eff_n * sizeof(float));
-    float *cand_d2 = (float *)malloc((size_t)cur_m * kc * sizeof(float));
-    int32_t *cand_idx = (int32_t *)malloc((size_t)cur_m * kc * sizeof(int32_t));
+    double *G_tile = (double *)malloc((size_t)cur_m * eff_n * sizeof(double));
+    double *cand_d2 = (double *)malloc((size_t)cur_m * k * sizeof(double));
+    int32_t *cand_idx = (int32_t *)malloc((size_t)cur_m * k * sizeof(int32_t));
     if (!G_tile || !cand_d2 || !cand_idx) {
-        free(G_tile); free(cand_d2); free(cand_idx);
+        free(G_tile);
+        free(cand_d2);
+        free(cand_idx);
+        atomic_store_explicit(&ctx->alloc_err, 1, memory_order_relaxed);
         return;
     }
 
-    for (int m = 0; m < cur_m * kc; m++) {
+    for (int m = 0; m < cur_m * k; m++) {
         cand_d2[m] = INFINITY;
         cand_idx[m] = INT32_MAX;
     }
 
     for (int c0 = 0; c0 < N; c0 += TILE_N) {
         int cur_n = (c0 + TILE_N <= N) ? TILE_N : (N - c0);
-        sm_sgemm(
+        sm_dgemm(
             SM_NO_TRANS, SM_TRANS,
             cur_m, cur_n, D,
-            -2.0f, ctx->X + (size_t)r0 * D, D,
-            ctx->X + (size_t)c0 * D, D,
-            0.0f, G_tile, cur_n
+            -2.0, ctx->X64 + (size_t)r0 * D, D,
+            ctx->X64 + (size_t)c0 * D, D,
+            0.0, G_tile, cur_n
         );
-        const float *norms_c = ctx->norms + c0;
+        const double *norms_c = ctx->norms + c0;
         for (int ml = 0; ml < cur_m; ml++) {
             const int i = r0 + ml;
-            const float ni = ctx->norms[i];
-            const float *prow = G_tile + (size_t)ml * cur_n;
-            float *hd = cand_d2 + (size_t)ml * kc;
-            int32_t *hi = cand_idx + (size_t)ml * kc;
-            float root_d = hd[0];
+            const double ni = ctx->norms[i];
+            const float *xi = ctx->X_orig + (size_t)i * D;
+            const double *prow = G_tile + (size_t)ml * cur_n;
+            double *hd = cand_d2 + (size_t)ml * k;
+            int32_t *hi = cand_idx + (size_t)ml * k;
+            double root_d = hd[0];
             int32_t root_i = hi[0];
             for (int jj = 0; jj < cur_n; jj++) {
                 int j = c0 + jj;
                 if (j == i) continue;
-                float d2 = (ni + norms_c[jj]) + prow[jj];
-                if (d2 < 0.0f) d2 = 0.0f;
-                if (d2 < root_d || (d2 == root_d && j < root_i)) {
-                    hd[0] = d2;
+                double n_sum = ni + norms_c[jj];
+                double approx_d2 = n_sum + prow[jj];
+                double tol = 1e-11 * n_sum + 1e-30;
+                double lb = approx_d2 - tol;
+                if (lb < 0.0) lb = 0.0;
+                if (lb > root_d || (lb == root_d && j > root_i)) continue;
+
+                const float *xj = ctx->X_orig + (size_t)j * D;
+                double ed2 = 0.0;
+                for (int d = 0; d < D; d++) {
+                    double df = (double)xi[d] - (double)xj[d];
+                    ed2 += df * df;
+                }
+                if (ed2 < root_d || (ed2 == root_d && j < root_i)) {
+                    hd[0] = ed2;
                     hi[0] = j;
-                    maxheap_sift_down(hd, hi, kc, 0);
+                    maxheap_sift_down_f64(hd, hi, k, 0);
                     root_d = hd[0];
                     root_i = hi[0];
                 }
@@ -274,13 +299,29 @@ static void knn_full_tile_worker(void *vctx, int64_t tile_id, int tid) {
         }
     }
 
-    knn_refine_ctx rctx = {
-        .X = ctx->X, .cand_idx = cand_idx,
-        .out_idx = ctx->out_idx, .out_d2 = ctx->out_d2,
-        .D = D, .r0 = r0, .k = k, .k_cand = kc
-    };
     for (int ml = 0; ml < cur_m; ml++) {
-        knn_refine_worker(&rctx, ml, 0);
+        const int i = r0 + ml;
+        double *hd = cand_d2 + (size_t)ml * k;
+        int32_t *hi = cand_idx + (size_t)ml * k;
+        /* Insertion sort the exact top-k candidates by (ed2, j) ascending */
+        for (int a = 1; a < k; a++) {
+            double vd = hd[a];
+            int32_t vi = hi[a];
+            int b = a - 1;
+            while (b >= 0 && (hd[b] > vd || (hd[b] == vd && hi[b] > vi))) {
+                hd[b + 1] = hd[b];
+                hi[b + 1] = hi[b];
+                b--;
+            }
+            hd[b + 1] = vd;
+            hi[b + 1] = vi;
+        }
+        int32_t *oi = ctx->out_idx + (size_t)i * k;
+        float *od = ctx->out_d2 + (size_t)i * k;
+        for (int u = 0; u < k; u++) {
+            oi[u] = hi[u];
+            od[u] = (float)hd[u];
+        }
     }
 
     free(G_tile);
@@ -318,37 +359,65 @@ static PyObject *py_knn_euclidean_f32(PyObject *self, PyObject *args) {
     int32_t *out_idx = (int32_t *)idx_buf.buf;
     float *out_d2 = (float *)d2_buf.buf;
 
-    const int k_cand = (N - 1) < (k + 24) ? (N - 1) : (k + 24);
-    float *norms = (float *)malloc((size_t)N * sizeof(float));
-    if (!norms) {
+    double *col_mean = (double *)calloc((size_t)D, sizeof(double));
+    double *X64 = (double *)malloc((size_t)N * D * sizeof(double));
+    double *norms = (double *)malloc((size_t)N * sizeof(double));
+    if (!col_mean || !X64 || !norms) {
+        free(col_mean);
+        free(X64);
+        free(norms);
         PyBuffer_Release(&x_buf);
         PyBuffer_Release(&idx_buf);
         PyBuffer_Release(&d2_buf);
         return PyErr_NoMemory();
     }
 
+    knn_full_tile_ctx fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    atomic_init(&fctx.alloc_err, 0);
+
     Py_BEGIN_ALLOW_THREADS
+    const double inv_N = 1.0 / (double)N;
     for (int i = 0; i < N; i++) {
         const float *xi = X + (size_t)i * D;
+        for (int d = 0; d < D; d++) col_mean[d] += (double)xi[d];
+    }
+    for (int d = 0; d < D; d++) col_mean[d] *= inv_N;
+
+    for (int i = 0; i < N; i++) {
+        const float *xi = X + (size_t)i * D;
+        double *x64i = X64 + (size_t)i * D;
         double s = 0.0;
-        for (int d = 0; d < D; d++) s += (double)xi[d] * (double)xi[d];
-        norms[i] = (float)s;
+        for (int d = 0; d < D; d++) {
+            double v = (double)xi[d] - col_mean[d];
+            x64i[d] = v;
+            s += v * v;
+        }
+        norms[i] = s;
     }
 
     const int tile_m = 128;
     const int n_tiles = (N + tile_m - 1) / tile_m;
-    knn_full_tile_ctx fctx = {
-        .X = X, .norms = norms,
-        .out_idx = out_idx, .out_d2 = out_d2,
-        .N = N, .D = D, .k = k, .k_cand = k_cand, .tile_m = tile_m
-    };
+    fctx.X_orig = X;
+    fctx.X64 = X64;
+    fctx.norms = norms;
+    fctx.out_idx = out_idx;
+    fctx.out_d2 = out_d2;
+    fctx.N = N;
+    fctx.D = D;
+    fctx.k = k;
+    fctx.tile_m = tile_m;
     sm_parallel_for(n_tiles, n_threads, 1, knn_full_tile_worker, &fctx);
     Py_END_ALLOW_THREADS
 
+    int had_err = atomic_load_explicit(&fctx.alloc_err, memory_order_relaxed);
+    free(col_mean);
+    free(X64);
     free(norms);
     PyBuffer_Release(&x_buf);
     PyBuffer_Release(&idx_buf);
     PyBuffer_Release(&d2_buf);
+    if (had_err) return PyErr_NoMemory();
     Py_RETURN_NONE;
 }
 
@@ -359,83 +428,103 @@ static PyObject *py_knn_euclidean_f32(PyObject *self, PyObject *args) {
  * ======================================================================================================== */
 
 #define SM_MAX_SLAB_B 512
+#define SM_ROW_CHUNK 64
+
+static void minkowski_accum_range(
+    const float *slab,
+    const int32_t *knn_idx,
+    double *acc,
+    int i0,
+    int i1,
+    int B,
+    int k,
+    int p,
+    double inv_k
+) {
+    memset(acc, 0, (size_t)B * sizeof(double));
+    double lag[SM_MAX_SLAB_B];
+
+    for (int i = i0; i < i1; i++) {
+        const float *xi = slab + (size_t)i * B;
+        const int32_t *nb = knn_idx + (size_t)i * k;
+        if (k == 5) {
+            const float *r0 = slab + (size_t)nb[0] * B;
+            const float *r1 = slab + (size_t)nb[1] * B;
+            const float *r2 = slab + (size_t)nb[2] * B;
+            const float *r3 = slab + (size_t)nb[3] * B;
+            const float *r4 = slab + (size_t)nb[4] * B;
+            for (int c = 0; c < B; c++) {
+                lag[c] = ((double)r0[c] + (double)r1[c] + (double)r2[c] + (double)r3[c] + (double)r4[c]) * 0.2;
+            }
+        } else {
+            const float *r0 = slab + (size_t)nb[0] * B;
+            for (int c = 0; c < B; c++) lag[c] = (double)r0[c];
+            for (int m = 1; m < k; m++) {
+                const float *rm = slab + (size_t)nb[m] * B;
+                for (int c = 0; c < B; c++) lag[c] += (double)rm[c];
+            }
+            for (int c = 0; c < B; c++) lag[c] *= inv_k;
+        }
+
+        if (p == 3) {
+            for (int c = 0; c < B; c++) {
+                double d = fabs((double)xi[c] - lag[c]);
+                acc[c] += d * d * d;
+            }
+        } else if (p == 2) {
+            for (int c = 0; c < B; c++) {
+                double d = (double)xi[c] - lag[c];
+                acc[c] += d * d;
+            }
+        } else if (p == 1) {
+            for (int c = 0; c < B; c++) {
+                acc[c] += fabs((double)xi[c] - lag[c]);
+            }
+        } else if (p == 4) {
+            for (int c = 0; c < B; c++) {
+                double d = (double)xi[c] - lag[c];
+                double d2 = d * d;
+                acc[c] += d2 * d2;
+            }
+        } else if (p == 5) {
+            for (int c = 0; c < B; c++) {
+                double d = fabs((double)xi[c] - lag[c]);
+                double d2 = d * d;
+                acc[c] += d2 * d2 * d;
+            }
+        } else {
+            double pd = (double)p;
+            for (int c = 0; c < B; c++) {
+                double d = fabs((double)xi[c] - lag[c]);
+                acc[c] += pow(d, pd);
+            }
+        }
+    }
+}
 
 typedef struct {
     const float *slab;
     const int32_t *knn_idx;
-    double *thread_acc; /* [32][SM_MAX_SLAB_B] */
+    double *chunk_acc; /* [n_chunks][B] */
     int N;
     int B;
     int k;
     int p;
-    float inv_k;
+    double inv_k;
 } minkowski_ctx;
 
-static void minkowski_worker(void *vctx, int64_t i64, int tid) {
+static void minkowski_chunk_worker(void *vctx, int64_t ch64, int tid) {
+    (void)tid;
     minkowski_ctx *ctx = (minkowski_ctx *)vctx;
-    const int i = (int)i64;
-    const int B = ctx->B;
-    const int k = ctx->k;
-    const int p = ctx->p;
-    const float inv_k = ctx->inv_k;
-    const float *slab = ctx->slab;
-    const float *xi = slab + (size_t)i * B;
-    const int32_t *nb = ctx->knn_idx + (size_t)i * k;
-    double *lacc = ctx->thread_acc + (size_t)tid * SM_MAX_SLAB_B;
-
-    float lag[SM_MAX_SLAB_B];
-    if (k == 5) {
-        const float *r0 = slab + (size_t)nb[0] * B;
-        const float *r1 = slab + (size_t)nb[1] * B;
-        const float *r2 = slab + (size_t)nb[2] * B;
-        const float *r3 = slab + (size_t)nb[3] * B;
-        const float *r4 = slab + (size_t)nb[4] * B;
-        for (int c = 0; c < B; c++) {
-            lag[c] = (r0[c] + r1[c] + r2[c] + r3[c] + r4[c]) * 0.2f;
-        }
-    } else {
-        const float *r0 = slab + (size_t)nb[0] * B;
-        for (int c = 0; c < B; c++) lag[c] = r0[c];
-        for (int m = 1; m < k; m++) {
-            const float *rm = slab + (size_t)nb[m] * B;
-            for (int c = 0; c < B; c++) lag[c] += rm[c];
-        }
-        for (int c = 0; c < B; c++) lag[c] *= inv_k;
-    }
-
-    if (p == 3) {
-        for (int c = 0; c < B; c++) {
-            double d = (double)fabsf(xi[c] - lag[c]);
-            lacc[c] += d * d * d;
-        }
-    } else if (p == 2) {
-        for (int c = 0; c < B; c++) {
-            double d = (double)(xi[c] - lag[c]);
-            lacc[c] += d * d;
-        }
-    } else if (p == 1) {
-        for (int c = 0; c < B; c++) {
-            lacc[c] += (double)fabsf(xi[c] - lag[c]);
-        }
-    } else if (p == 4) {
-        for (int c = 0; c < B; c++) {
-            double d = (double)(xi[c] - lag[c]);
-            double d2 = d * d;
-            lacc[c] += d2 * d2;
-        }
-    } else if (p == 5) {
-        for (int c = 0; c < B; c++) {
-            double d = (double)fabsf(xi[c] - lag[c]);
-            double d2 = d * d;
-            lacc[c] += d2 * d2 * d;
-        }
-    } else {
-        double pd = (double)p;
-        for (int c = 0; c < B; c++) {
-            double d = (double)fabsf(xi[c] - lag[c]);
-            lacc[c] += pow(d, pd);
-        }
-    }
+    int i0 = (int)ch64 * SM_ROW_CHUNK;
+    if (i0 >= ctx->N) return;
+    int i1 = i0 + SM_ROW_CHUNK;
+    if (i1 > ctx->N) i1 = ctx->N;
+    minkowski_accum_range(
+        ctx->slab, ctx->knn_idx,
+        ctx->chunk_acc + (size_t)ch64 * ctx->B,
+        i0, i1, ctx->B, ctx->k, ctx->p, ctx->inv_k
+    );
 }
 
 static PyObject *py_minkowski_lag_slab_f32(PyObject *self, PyObject *args) {
@@ -464,8 +553,9 @@ static PyObject *py_minkowski_lag_slab_f32(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    double *thread_acc = (double *)calloc(32 * SM_MAX_SLAB_B, sizeof(double));
-    if (!thread_acc) {
+    const int n_chunks = (N + SM_ROW_CHUNK - 1) / SM_ROW_CHUNK;
+    double *chunk_acc = (double *)calloc((size_t)n_chunks * B, sizeof(double));
+    if (!chunk_acc) {
         PyBuffer_Release(&slab_buf);
         PyBuffer_Release(&knn_buf);
         PyBuffer_Release(&out_buf);
@@ -480,15 +570,15 @@ static PyObject *py_minkowski_lag_slab_f32(PyObject *self, PyObject *args) {
     minkowski_ctx ctx = {
         .slab = slab,
         .knn_idx = knn_idx,
-        .thread_acc = thread_acc,
+        .chunk_acc = chunk_acc,
         .N = N, .B = B, .k = k, .p = p,
-        .inv_k = 1.0f / (float)k
+        .inv_k = 1.0 / (double)k
     };
-    sm_parallel_for(N, n_threads, 64, minkowski_worker, &ctx);
+    sm_parallel_for(n_chunks, n_threads, 1, minkowski_chunk_worker, &ctx);
 
     for (int c = 0; c < B; c++) {
         double s = 0.0;
-        for (int t = 0; t < 32; t++) s += thread_acc[t * SM_MAX_SLAB_B + c];
+        for (int ch = 0; ch < n_chunks; ch++) s += chunk_acc[(size_t)ch * B + c];
         if (p == 3) out[c] = cbrt(s);
         else if (p == 2) out[c] = sqrt(s);
         else if (p == 1) out[c] = s;
@@ -497,7 +587,7 @@ static PyObject *py_minkowski_lag_slab_f32(PyObject *self, PyObject *args) {
     }
     Py_END_ALLOW_THREADS
 
-    free(thread_acc);
+    free(chunk_acc);
     PyBuffer_Release(&slab_buf);
     PyBuffer_Release(&knn_buf);
     PyBuffer_Release(&out_buf);
@@ -514,7 +604,7 @@ typedef struct {
     int N;
     int k;
     int p;
-    float inv_k;
+    double inv_k;
 } minkowski_multi_ctx;
 
 static void minkowski_multi_worker(void *vctx, int64_t s_id, int tid) {
@@ -526,23 +616,23 @@ static void minkowski_multi_worker(void *vctx, int64_t s_id, int tid) {
     const int N = ctx->N;
     const int k = ctx->k;
     const int p = ctx->p;
-    const float inv_k = ctx->inv_k;
+    const double inv_k = ctx->inv_k;
 
-    double acc[SM_MAX_SLAB_B];
-    memset(acc, 0, (size_t)B * sizeof(double));
+    double tot_acc[SM_MAX_SLAB_B];
+    double ch_acc[SM_MAX_SLAB_B];
+    memset(tot_acc, 0, (size_t)B * sizeof(double));
 
-    minkowski_ctx single_ctx = {
-        .slab = slab,
-        .knn_idx = ctx->knn_idx,
-        .thread_acc = acc,
-        .N = N, .B = B, .k = k, .p = p, .inv_k = inv_k
-    };
-    for (int i = 0; i < N; i++) {
-        minkowski_worker(&single_ctx, i, 0);
+    const int n_chunks = (N + SM_ROW_CHUNK - 1) / SM_ROW_CHUNK;
+    for (int ch = 0; ch < n_chunks; ch++) {
+        int i0 = ch * SM_ROW_CHUNK;
+        int i1 = i0 + SM_ROW_CHUNK;
+        if (i1 > N) i1 = N;
+        minkowski_accum_range(slab, ctx->knn_idx, ch_acc, i0, i1, B, k, p, inv_k);
+        for (int c = 0; c < B; c++) tot_acc[c] += ch_acc[c];
     }
 
     for (int c = 0; c < B; c++) {
-        double s = acc[c];
+        double s = tot_acc[c];
         double val;
         if (p == 3) val = cbrt(s);
         else if (p == 2) val = sqrt(s);
@@ -631,7 +721,7 @@ static PyObject *py_minkowski_lag_slabs_f32(PyObject *self, PyObject *args) {
             .out_scores = (double *)out_buf.buf,
             .n_slabs = (int)n_slabs,
             .N = N, .k = k, .p = p,
-            .inv_k = 1.0f / (float)k
+            .inv_k = 1.0 / (double)k
         };
         sm_parallel_for((int64_t)n_slabs, n_threads, 1, minkowski_multi_worker, &mctx);
         Py_END_ALLOW_THREADS
@@ -740,48 +830,66 @@ static PyObject *py_umap_smooth_knn_f64(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+#define SM_EDGE_CHUNK 512
+
 typedef struct {
     const float *X_act;
     const double *w_act;
     const int32_t *edge_u;
     const int32_t *edge_v;
+    const double *p_tilde;
     const double *gamma;
     double *d2_buf;
     double *q_buf;
-    double partial_Z[32];
+    double *chunk_Z;
+    double *chunk_psum;
+    int M;
     int A;
 } scmer_fwd1_ctx;
 
-static void scmer_fwd1_worker(void *vctx, int64_t e, int tid) {
+static void scmer_fwd1_chunk_worker(void *vctx, int64_t ch64, int tid) {
+    (void)tid;
     scmer_fwd1_ctx *ctx = (scmer_fwd1_ctx *)vctx;
     const int A = ctx->A;
-    double d2 = 0.0;
-    if (A > 0) {
-        const float *xu = ctx->X_act + (size_t)ctx->edge_u[e] * A;
-        const float *xv = ctx->X_act + (size_t)ctx->edge_v[e] * A;
-        const double *w = ctx->w_act;
-        int a = 0;
+    int e0 = (int)ch64 * SM_EDGE_CHUNK;
+    if (e0 >= ctx->M) return;
+    int e1 = e0 + SM_EDGE_CHUNK;
+    if (e1 > ctx->M) e1 = ctx->M;
+
+    double z_acc = 0.0;
+    double p_acc = 0.0;
+    for (int e = e0; e < e1; e++) {
+        double d2 = 0.0;
+        if (A > 0) {
+            const float *xu = ctx->X_act + (size_t)ctx->edge_u[e] * A;
+            const float *xv = ctx->X_act + (size_t)ctx->edge_v[e] * A;
+            const double *w = ctx->w_act;
+            int a = 0;
 #if defined(SM_HAS_NEON) && defined(__aarch64__)
-        float64x2_t vacc0 = vdupq_n_f64(0.0);
-        float64x2_t vacc1 = vdupq_n_f64(0.0);
-        for (; a + 4 <= A; a += 4) {
-            float32x4_t vdf = vsubq_f32(vld1q_f32(xu + a), vld1q_f32(xv + a));
-            float64x2_t vd0 = vcvt_f64_f32(vget_low_f32(vdf));
-            float64x2_t vd1 = vcvt_high_f64_f32(vdf);
-            vacc0 = vfmaq_f64(vacc0, vld1q_f64(w + a), vmulq_f64(vd0, vd0));
-            vacc1 = vfmaq_f64(vacc1, vld1q_f64(w + a + 2), vmulq_f64(vd1, vd1));
-        }
-        d2 += vaddvq_f64(vaddq_f64(vacc0, vacc1));
+            float64x2_t vacc0 = vdupq_n_f64(0.0);
+            float64x2_t vacc1 = vdupq_n_f64(0.0);
+            for (; a + 4 <= A; a += 4) {
+                float32x4_t vdf = vsubq_f32(vld1q_f32(xu + a), vld1q_f32(xv + a));
+                float64x2_t vd0 = vcvt_f64_f32(vget_low_f32(vdf));
+                float64x2_t vd1 = vcvt_high_f64_f32(vdf);
+                vacc0 = vfmaq_f64(vacc0, vld1q_f64(w + a), vmulq_f64(vd0, vd0));
+                vacc1 = vfmaq_f64(vacc1, vld1q_f64(w + a + 2), vmulq_f64(vd1, vd1));
+            }
+            d2 += vaddvq_f64(vaddq_f64(vacc0, vacc1));
 #endif
-        for (; a < A; a++) {
-            double diff = (double)xu[a] - (double)xv[a];
-            d2 += w[a] * diff * diff;
+            for (; a < A; a++) {
+                double diff = (double)xu[a] - (double)xv[a];
+                d2 += w[a] * diff * diff;
+            }
         }
+        double qe = ctx->gamma[e] / (1.0 + d2);
+        ctx->d2_buf[e] = d2;
+        ctx->q_buf[e] = qe;
+        z_acc += qe;
+        p_acc += ctx->p_tilde[e];
     }
-    double qe = ctx->gamma[e] / (1.0 + d2);
-    ctx->d2_buf[e] = d2;
-    ctx->q_buf[e] = qe;
-    ctx->partial_Z[tid] += qe;
+    ctx->chunk_Z[ch64] = z_acc;
+    ctx->chunk_psum[ch64] = p_acc;
 }
 
 typedef struct {
@@ -789,22 +897,36 @@ typedef struct {
     const double *d2_buf;
     const double *q_buf;
     double *alpha_out;
+    double *chunk_kl;
     double inv_Z;
-    double partial_kl[32];
+    double p_sum;
+    int M;
 } scmer_fwd2_ctx;
 
-static void scmer_fwd2_worker(void *vctx, int64_t e, int tid) {
+static void scmer_fwd2_chunk_worker(void *vctx, int64_t ch64, int tid) {
+    (void)tid;
     scmer_fwd2_ctx *ctx = (scmer_fwd2_ctx *)vctx;
-    double pe = ctx->p_tilde[e];
-    double Qe = ctx->q_buf[e] * ctx->inv_Z;
-    double d2 = ctx->d2_buf[e];
-    if (ctx->alpha_out) {
-        ctx->alpha_out[e] = (pe - Qe) / (1.0 + d2);
+    int e0 = (int)ch64 * SM_EDGE_CHUNK;
+    if (e0 >= ctx->M) return;
+    int e1 = e0 + SM_EDGE_CHUNK;
+    if (e1 > ctx->M) e1 = ctx->M;
+
+    const double inv_Z = ctx->inv_Z;
+    const double p_sum = ctx->p_sum;
+    double kl_acc = 0.0;
+    for (int e = e0; e < e1; e++) {
+        double pe = ctx->p_tilde[e];
+        double Qe = ctx->q_buf[e] * inv_Z;
+        double d2 = ctx->d2_buf[e];
+        if (ctx->alpha_out) {
+            ctx->alpha_out[e] = (pe - p_sum * Qe) / (1.0 + d2);
+        }
+        if (pe > 0.0) {
+            double q_safe = Qe > 1e-300 ? Qe : 1e-300;
+            kl_acc += pe * log(pe / q_safe);
+        }
     }
-    if (pe > 0.0) {
-        double q_safe = Qe > 1e-300 ? Qe : 1e-300;
-        ctx->partial_kl[tid] += pe * log(pe / q_safe);
-    }
+    ctx->chunk_kl[ch64] = kl_acc;
 }
 
 static PyObject *py_scmer_forward_kl_f32(PyObject *self, PyObject *args) {
@@ -833,49 +955,66 @@ static PyObject *py_scmer_forward_kl_f32(PyObject *self, PyObject *args) {
         return NULL;
     }
 
+    const int n_echunks = (M + SM_EDGE_CHUNK - 1) / SM_EDGE_CHUNK;
     double *d2_tmp = (double *)malloc((size_t)M * sizeof(double));
     double *q_tmp = (double *)malloc((size_t)M * sizeof(double));
-    if (!d2_tmp || !q_tmp) {
-        free(d2_tmp); free(q_tmp);
+    double *ch_buf = (double *)calloc((size_t)n_echunks * 3, sizeof(double));
+    if (!d2_tmp || !q_tmp || !ch_buf) {
+        free(d2_tmp); free(q_tmp); free(ch_buf);
         PyBuffer_Release(&x_buf); PyBuffer_Release(&w_buf);
         PyBuffer_Release(&u_buf); PyBuffer_Release(&v_buf);
         PyBuffer_Release(&p_buf); PyBuffer_Release(&g_buf);
         PyBuffer_Release(&alpha_buf);
         return PyErr_NoMemory();
     }
+    double *chunk_Z = ch_buf;
+    double *chunk_psum = ch_buf + n_echunks;
+    double *chunk_kl = ch_buf + 2 * n_echunks;
 
     double loss_kl = 0.0;
     Py_BEGIN_ALLOW_THREADS
-    scmer_fwd1_ctx c1;
-    memset(&c1, 0, sizeof(c1));
-    c1.X_act = A > 0 ? (const float *)x_buf.buf : NULL;
-    c1.w_act = A > 0 ? (const double *)w_buf.buf : NULL;
-    c1.edge_u = (const int32_t *)u_buf.buf;
-    c1.edge_v = (const int32_t *)v_buf.buf;
-    c1.gamma = (const double *)g_buf.buf;
-    c1.d2_buf = d2_tmp;
-    c1.q_buf = q_tmp;
-    c1.A = A;
-    sm_parallel_for(M, n_threads, 512, scmer_fwd1_worker, &c1);
+    scmer_fwd1_ctx c1 = {
+        .X_act = A > 0 ? (const float *)x_buf.buf : NULL,
+        .w_act = A > 0 ? (const double *)w_buf.buf : NULL,
+        .edge_u = (const int32_t *)u_buf.buf,
+        .edge_v = (const int32_t *)v_buf.buf,
+        .p_tilde = (const double *)p_buf.buf,
+        .gamma = (const double *)g_buf.buf,
+        .d2_buf = d2_tmp,
+        .q_buf = q_tmp,
+        .chunk_Z = chunk_Z,
+        .chunk_psum = chunk_psum,
+        .M = M,
+        .A = A
+    };
+    sm_parallel_for(n_echunks, n_threads, 1, scmer_fwd1_chunk_worker, &c1);
 
     double Z = 0.0;
-    for (int t = 0; t < 32; t++) Z += c1.partial_Z[t];
+    double p_sum = 0.0;
+    for (int ch = 0; ch < n_echunks; ch++) {
+        Z += chunk_Z[ch];
+        p_sum += chunk_psum[ch];
+    }
     if (Z <= 0.0) Z = 1e-300;
 
-    scmer_fwd2_ctx c2;
-    memset(&c2, 0, sizeof(c2));
-    c2.p_tilde = (const double *)p_buf.buf;
-    c2.d2_buf = d2_tmp;
-    c2.q_buf = q_tmp;
-    c2.alpha_out = compute_alpha ? (double *)alpha_buf.buf : NULL;
-    c2.inv_Z = 1.0 / Z;
-    sm_parallel_for(M, n_threads, 512, scmer_fwd2_worker, &c2);
+    scmer_fwd2_ctx c2 = {
+        .p_tilde = (const double *)p_buf.buf,
+        .d2_buf = d2_tmp,
+        .q_buf = q_tmp,
+        .alpha_out = compute_alpha ? (double *)alpha_buf.buf : NULL,
+        .chunk_kl = chunk_kl,
+        .inv_Z = 1.0 / Z,
+        .p_sum = p_sum,
+        .M = M
+    };
+    sm_parallel_for(n_echunks, n_threads, 1, scmer_fwd2_chunk_worker, &c2);
 
-    for (int t = 0; t < 32; t++) loss_kl += c2.partial_kl[t];
+    for (int ch = 0; ch < n_echunks; ch++) loss_kl += chunk_kl[ch];
     Py_END_ALLOW_THREADS
 
     free(d2_tmp);
     free(q_tmp);
+    free(ch_buf);
     PyBuffer_Release(&x_buf); PyBuffer_Release(&w_buf);
     PyBuffer_Release(&u_buf); PyBuffer_Release(&v_buf);
     PyBuffer_Release(&p_buf); PyBuffer_Release(&g_buf);
@@ -886,6 +1025,77 @@ static PyObject *py_scmer_forward_kl_f32(PyObject *self, PyObject *args) {
 /* Exact Graph-Laplacian Slab Gradient:
  * grad[c] = sum_i r[i] * S[i,c]^2 - 2 * sum_i S[i,c] * (sum_{p in row i} alpha[p] * S[indices[p], c])
  */
+static void lap_quad_accum_range(
+    const float *slab_f32,
+    const double *slab_f64,
+    const int64_t *indptr,
+    const int32_t *indices,
+    const double *alpha_data,
+    const double *r_vec,
+    double *lgrad,
+    int i0,
+    int i1,
+    int B,
+    int is_f64
+) {
+    memset(lgrad, 0, (size_t)B * sizeof(double));
+    double lag[SM_MAX_SLAB_B];
+
+    if (!is_f64) {
+        for (int i = i0; i < i1; i++) {
+            const int64_t p0 = indptr[i];
+            const int64_t p1 = indptr[i + 1];
+            const double ri = r_vec[i];
+            const float *xi = slab_f32 + (size_t)i * B;
+            if (ri != 0.0) {
+                for (int c = 0; c < B; c++) {
+                    double xic = (double)xi[c];
+                    lgrad[c] += ri * xic * xic;
+                }
+            }
+            if (p0 < p1) {
+                memset(lag, 0, (size_t)B * sizeof(double));
+                for (int64_t p = p0; p < p1; p++) {
+                    const double aij = alpha_data[p];
+                    const float *xj = slab_f32 + (size_t)indices[p] * B;
+                    for (int c = 0; c < B; c++) {
+                        lag[c] += aij * (double)xj[c];
+                    }
+                }
+                for (int c = 0; c < B; c++) {
+                    lgrad[c] -= 2.0 * (double)xi[c] * lag[c];
+                }
+            }
+        }
+    } else {
+        for (int i = i0; i < i1; i++) {
+            const int64_t p0 = indptr[i];
+            const int64_t p1 = indptr[i + 1];
+            const double ri = r_vec[i];
+            const double *xi = slab_f64 + (size_t)i * B;
+            if (ri != 0.0) {
+                for (int c = 0; c < B; c++) {
+                    double xic = xi[c];
+                    lgrad[c] += ri * xic * xic;
+                }
+            }
+            if (p0 < p1) {
+                memset(lag, 0, (size_t)B * sizeof(double));
+                for (int64_t p = p0; p < p1; p++) {
+                    const double aij = alpha_data[p];
+                    const double *xj = slab_f64 + (size_t)indices[p] * B;
+                    for (int c = 0; c < B; c++) {
+                        lag[c] += aij * xj[c];
+                    }
+                }
+                for (int c = 0; c < B; c++) {
+                    lgrad[c] -= 2.0 * xi[c] * lag[c];
+                }
+            }
+        }
+    }
+}
+
 typedef struct {
     const float *slab_f32;
     const double *slab_f64;
@@ -893,65 +1103,25 @@ typedef struct {
     const int32_t *indices;
     const double *alpha_data;
     const double *r_vec;
-    double *thread_grad; /* [32][SM_MAX_SLAB_B] */
+    double *chunk_grad; /* [n_chunks][B] */
+    int N;
     int B;
     int is_f64;
 } lap_quad_ctx;
 
-static void lap_quad_worker(void *vctx, int64_t i64, int tid) {
+static void lap_quad_chunk_worker(void *vctx, int64_t ch64, int tid) {
+    (void)tid;
     lap_quad_ctx *ctx = (lap_quad_ctx *)vctx;
-    const int i = (int)i64;
-    const int B = ctx->B;
-    const int64_t p0 = ctx->indptr[i];
-    const int64_t p1 = ctx->indptr[i + 1];
-    const double ri = ctx->r_vec[i];
-    double *lgrad = ctx->thread_grad + (size_t)tid * SM_MAX_SLAB_B;
-
-    if (!ctx->is_f64) {
-        const float *xi = ctx->slab_f32 + (size_t)i * B;
-        if (ri != 0.0) {
-            for (int c = 0; c < B; c++) {
-                double xic = (double)xi[c];
-                lgrad[c] += ri * xic * xic;
-            }
-        }
-        if (p0 < p1) {
-            double lag[SM_MAX_SLAB_B];
-            memset(lag, 0, (size_t)B * sizeof(double));
-            for (int64_t p = p0; p < p1; p++) {
-                const double aij = ctx->alpha_data[p];
-                const float *xj = ctx->slab_f32 + (size_t)ctx->indices[p] * B;
-                for (int c = 0; c < B; c++) {
-                    lag[c] += aij * (double)xj[c];
-                }
-            }
-            for (int c = 0; c < B; c++) {
-                lgrad[c] -= 2.0 * (double)xi[c] * lag[c];
-            }
-        }
-    } else {
-        const double *xi = ctx->slab_f64 + (size_t)i * B;
-        if (ri != 0.0) {
-            for (int c = 0; c < B; c++) {
-                double xic = xi[c];
-                lgrad[c] += ri * xic * xic;
-            }
-        }
-        if (p0 < p1) {
-            double lag[SM_MAX_SLAB_B];
-            memset(lag, 0, (size_t)B * sizeof(double));
-            for (int64_t p = p0; p < p1; p++) {
-                const double aij = ctx->alpha_data[p];
-                const double *xj = ctx->slab_f64 + (size_t)ctx->indices[p] * B;
-                for (int c = 0; c < B; c++) {
-                    lag[c] += aij * xj[c];
-                }
-            }
-            for (int c = 0; c < B; c++) {
-                lgrad[c] -= 2.0 * xi[c] * lag[c];
-            }
-        }
-    }
+    int i0 = (int)ch64 * SM_ROW_CHUNK;
+    if (i0 >= ctx->N) return;
+    int i1 = i0 + SM_ROW_CHUNK;
+    if (i1 > ctx->N) i1 = ctx->N;
+    lap_quad_accum_range(
+        ctx->slab_f32, ctx->slab_f64,
+        ctx->indptr, ctx->indices, ctx->alpha_data, ctx->r_vec,
+        ctx->chunk_grad + (size_t)ch64 * ctx->B,
+        i0, i1, ctx->B, ctx->is_f64
+    );
 }
 
 static PyObject *py_laplacian_quadform_slab(PyObject *self, PyObject *args) {
@@ -989,8 +1159,9 @@ static PyObject *py_laplacian_quadform_slab(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    double *thread_grad = (double *)calloc(32 * SM_MAX_SLAB_B, sizeof(double));
-    if (!thread_grad) {
+    const int n_chunks = (N + SM_ROW_CHUNK - 1) / SM_ROW_CHUNK;
+    double *chunk_grad = (double *)calloc((size_t)n_chunks * B, sizeof(double));
+    if (!chunk_grad) {
         PyBuffer_Release(&slab_buf); PyBuffer_Release(&ip_buf);
         PyBuffer_Release(&idx_buf); PyBuffer_Release(&dat_buf);
         PyBuffer_Release(&r_buf); PyBuffer_Release(&out_buf);
@@ -1006,20 +1177,21 @@ static PyObject *py_laplacian_quadform_slab(PyObject *self, PyObject *args) {
         .indices = (const int32_t *)idx_buf.buf,
         .alpha_data = (const double *)dat_buf.buf,
         .r_vec = (const double *)r_buf.buf,
-        .thread_grad = thread_grad,
+        .chunk_grad = chunk_grad,
+        .N = N,
         .B = B,
         .is_f64 = is_f64
     };
-    sm_parallel_for(N, n_threads, 64, lap_quad_worker, &ctx);
+    sm_parallel_for(n_chunks, n_threads, 1, lap_quad_chunk_worker, &ctx);
 
     for (int c = 0; c < B; c++) {
         double s = 0.0;
-        for (int t = 0; t < 32; t++) s += thread_grad[t * SM_MAX_SLAB_B + c];
+        for (int ch = 0; ch < n_chunks; ch++) s += chunk_grad[(size_t)ch * B + c];
         out[c] = s;
     }
     Py_END_ALLOW_THREADS
 
-    free(thread_grad);
+    free(chunk_grad);
     PyBuffer_Release(&slab_buf); PyBuffer_Release(&ip_buf);
     PyBuffer_Release(&idx_buf); PyBuffer_Release(&dat_buf);
     PyBuffer_Release(&r_buf); PyBuffer_Release(&out_buf);
@@ -1046,24 +1218,22 @@ static void lap_multi_worker(void *vctx, int64_t s_id, int tid) {
     const int64_t *pos = ctx->slab_pos[s_id];
     const int N = ctx->N;
 
-    double grad[SM_MAX_SLAB_B];
-    memset(grad, 0, (size_t)B * sizeof(double));
-    lap_quad_ctx single_ctx = {
-        .slab_f32 = slab,
-        .slab_f64 = NULL,
-        .indptr = ctx->indptr,
-        .indices = ctx->indices,
-        .alpha_data = ctx->alpha_data,
-        .r_vec = ctx->r_vec,
-        .thread_grad = grad,
-        .B = B,
-        .is_f64 = 0
-    };
-    for (int i = 0; i < N; i++) {
-        lap_quad_worker(&single_ctx, i, 0);
+    double tot_grad[SM_MAX_SLAB_B];
+    double ch_grad[SM_MAX_SLAB_B];
+    memset(tot_grad, 0, (size_t)B * sizeof(double));
+    const int n_chunks = (N + SM_ROW_CHUNK - 1) / SM_ROW_CHUNK;
+    for (int ch = 0; ch < n_chunks; ch++) {
+        int i0 = ch * SM_ROW_CHUNK;
+        int i1 = i0 + SM_ROW_CHUNK;
+        if (i1 > N) i1 = N;
+        lap_quad_accum_range(
+            slab, NULL, ctx->indptr, ctx->indices, ctx->alpha_data, ctx->r_vec,
+            ch_grad, i0, i1, B, 0
+        );
+        for (int c = 0; c < B; c++) tot_grad[c] += ch_grad[c];
     }
     for (int c = 0; c < B; c++) {
-        ctx->out_grad[pos[c]] = grad[c];
+        ctx->out_grad[pos[c]] = tot_grad[c];
     }
 }
 
@@ -1287,9 +1457,9 @@ typedef struct {
     const float *Y_norm;
     const float *b_head;
     float *Out;      /* [B, 2*G_t] in: H2 @ W_head; out: dOut if do_bwd */
-    double partial_loss[32];
-    double partial_pos_mse[32];
-    double partial_pos_cnt[32];
+    double *row_loss;
+    double *row_pos_mse;
+    double *row_pos_cnt;
     int G_t;
     int do_bwd;
     float inv_BG;
@@ -1337,6 +1507,7 @@ static inline float32x4_t sm_neon_log1p_unit(float32x4_t ve) {
 #endif
 
 static void hurdle_head_worker(void *vctx, int64_t b64, int tid) {
+    (void)tid;
     hurdle_head_ctx *ctx = (hurdle_head_ctx *)vctx;
     const int G_t = ctx->G_t;
     const float *yb = ctx->Y_norm + (size_t)b64 * G_t;
@@ -1418,9 +1589,9 @@ static void hurdle_head_worker(void *vctx, int64_t b64, int tid) {
             out_expr[g] = inv_BG * (2.0f * w_mse * diff);
         }
     }
-    ctx->partial_loss[tid] += l_sum;
-    ctx->partial_pos_mse[tid] += mse_sum;
-    ctx->partial_pos_cnt[tid] += pos_cnt;
+    ctx->row_loss[b64] = l_sum;
+    if (ctx->row_pos_mse) ctx->row_pos_mse[b64] = mse_sum;
+    if (ctx->row_pos_cnt) ctx->row_pos_cnt[b64] = pos_cnt;
 }
 
 static double compute_ce_head_f32(
@@ -1594,19 +1765,27 @@ static PyObject *py_persist_eliminate_step_f32(PyObject *self, PyObject *args) {
         task_loss = compute_ce_head_f32(Out, P + off_bh, (const int32_t *)y_buf.buf, B, O_dim, 1, NULL);
     } else {
         int G_t = O_dim / 2;
-        hurdle_head_ctx hctx;
-        memset(&hctx, 0, sizeof(hctx));
-        hctx.Y_norm = (const float *)y_buf.buf;
-        hctx.b_head = P + off_bh;
-        hctx.Out = Out;
-        hctx.G_t = G_t;
-        hctx.do_bwd = 1;
-        hctx.inv_BG = 1.0f / ((float)B * (float)G_t);
-        hctx.mse_weight = 1.0f;
-        sm_parallel_for(B, n_threads, 16, hurdle_head_worker, &hctx);
-        double lsum = 0.0;
-        for (int t = 0; t < 32; t++) lsum += hctx.partial_loss[t];
-        task_loss = lsum / ((double)B * (double)G_t);
+        double rl_stack[512];
+        double *rl = B <= 512 ? rl_stack : (double *)calloc((size_t)B, sizeof(double));
+        if (rl) {
+            hurdle_head_ctx hctx = {
+                .Y_norm = (const float *)y_buf.buf,
+                .b_head = P + off_bh,
+                .Out = Out,
+                .row_loss = rl,
+                .row_pos_mse = NULL,
+                .row_pos_cnt = NULL,
+                .G_t = G_t,
+                .do_bwd = 1,
+                .inv_BG = 1.0f / ((float)B * (float)G_t),
+                .mse_weight = 1.0f
+            };
+            sm_parallel_for(B, n_threads, 16, hurdle_head_worker, &hctx);
+            double lsum = 0.0;
+            for (int b = 0; b < B; b++) lsum += rl[b];
+            task_loss = lsum / ((double)B * (double)G_t);
+            if (B > 512) free(rl);
+        }
     }
 
     /* 3. Analytic Backward via cblas_sgemm */
@@ -1805,24 +1984,32 @@ static PyObject *py_persist_select_step_f32(PyObject *self, PyObject *args) {
         if (mode == 2) aux_metric = (double)correct / (double)B;
     } else {
         int G_t = O_dim / 2;
-        hurdle_head_ctx hctx;
-        memset(&hctx, 0, sizeof(hctx));
-        hctx.Y_norm = (const float *)y_buf.buf;
-        hctx.b_head = P + off_bh;
-        hctx.Out = Out;
-        hctx.G_t = G_t;
-        hctx.do_bwd = do_bwd;
-        hctx.inv_BG = 1.0f / ((float)B * (float)G_t);
-        hctx.mse_weight = 1.0f;
-        sm_parallel_for(B, n_threads, 16, hurdle_head_worker, &hctx);
-        double lsum = 0.0, msum = 0.0, pcnt = 0.0;
-        for (int t = 0; t < 32; t++) {
-            lsum += hctx.partial_loss[t];
-            msum += hctx.partial_pos_mse[t];
-            pcnt += hctx.partial_pos_cnt[t];
+        double rm_stack[3 * 512];
+        double *rm = B <= 512 ? rm_stack : (double *)calloc((size_t)B * 3, sizeof(double));
+        if (rm) {
+            hurdle_head_ctx hctx = {
+                .Y_norm = (const float *)y_buf.buf,
+                .b_head = P + off_bh,
+                .Out = Out,
+                .row_loss = rm,
+                .row_pos_mse = rm + B,
+                .row_pos_cnt = rm + 2 * B,
+                .G_t = G_t,
+                .do_bwd = do_bwd,
+                .inv_BG = 1.0f / ((float)B * (float)G_t),
+                .mse_weight = 1.0f
+            };
+            sm_parallel_for(B, n_threads, 16, hurdle_head_worker, &hctx);
+            double lsum = 0.0, msum = 0.0, pcnt = 0.0;
+            for (int b = 0; b < B; b++) {
+                lsum += rm[b];
+                msum += rm[B + b];
+                pcnt += rm[2 * B + b];
+            }
+            task_loss = lsum / ((double)B * (double)G_t);
+            if (mode == 2) aux_metric = pcnt > 0.0 ? (msum / pcnt) : 0.0;
+            if (B > 512) free(rm);
         }
-        task_loss = lsum / ((double)B * (double)G_t);
-        if (mode == 2) aux_metric = pcnt > 0.0 ? (msum / pcnt) : 0.0;
     }
 
     if (do_bwd) {

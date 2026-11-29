@@ -23,11 +23,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import sscm
-from sscm._lib import M
 
 from .._core.build_ext import load_or_build_c_module
-from .._input import PanelResult, PreparedMatrix, prepare_matrix
-from .manifold import _validate_sscm_input
+from .._input import PanelResult, PreparedMatrix
+from .manifold import (
+    _decode_sscm_into,
+    _prepare_sscm_panel_input,
+    _resolve_candidate_indices,
+    _validate_sscm_input,
+)
 
 _C = load_or_build_c_module("_c_manifold_neural", "c_manifold_neural.c")
 
@@ -121,32 +125,37 @@ def _init_stage2_params(
 
 
 def _extract_distinct_panel_from_theta(theta: np.ndarray, K: int, tau_final: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Extract `K` strictly distinct gene indices from selector logits `theta [K, G_s]`."""
+    """Extract `K` strictly distinct gene indices from selector logits `theta [K, G_s]`, preserving slot alignment."""
     K_slots, G_s = theta.shape
     assert K == K_slots and K <= G_s
-    scaled = (theta.astype(np.float64)) / max(float(tau_final), 1e-3)
+    th64 = theta.astype(np.float64)
+    scaled = th64 / max(float(tau_final), 1e-3)
     scaled -= scaled.max(axis=1, keepdims=True)
     probs = np.exp(scaled)
     probs /= probs.sum(axis=1, keepdims=True)
 
-    # Assign most confident slots first, disallowing duplicates
+    # Assign most confident slots first (breaking p=1.0 saturation ties by top1-top2 logit margin)
     slot_conf = probs.max(axis=1)
-    slot_order = np.argsort(-slot_conf, kind="mergesort")
+    if G_s >= 2:
+        part = np.partition(th64, G_s - 2, axis=1)
+        slot_margin = part[:, -1] - part[:, -2]
+    else:
+        slot_margin = th64[:, 0]
+    slot_order = np.lexsort((np.arange(K, dtype=np.int64), -slot_margin, -slot_conf))
     used = np.zeros(G_s, dtype=bool)
     chosen_sub = np.empty(K, dtype=np.int64)
     chosen_prob = np.empty(K, dtype=np.float64)
 
-    for out_r, s in enumerate(slot_order):
-        p_row = probs[s].copy()
-        p_row[used] = -1.0
-        j_best = int(np.argmax(p_row))
+    for s in slot_order:
+        row_logits = th64[s].copy()
+        row_logits[used] = -np.inf
+        j_best = int(np.argmax(row_logits))
         used[j_best] = True
-        chosen_sub[out_r] = j_best
-        chosen_prob[out_r] = float(probs[s, j_best])
+        chosen_sub[s] = j_best
+        chosen_prob[s] = float(probs[s, j_best])
 
     M_hard = np.zeros((K, G_s), dtype=np.float32)
-    for r in range(K):
-        M_hard[r, chosen_sub[r]] = 1.0
+    M_hard[np.arange(K), chosen_sub] = 1.0
     return chosen_sub, chosen_prob, M_hard
 
 
@@ -155,6 +164,7 @@ def persist_panel(
     n_genes: int = 32,
     *,
     labels: Sequence[Any] | np.ndarray | pd.Series | str | None = None,
+    candidate_genes: Sequence[int | str] | np.ndarray | None = None,
     n_candidates: int | None = None,
     n_targets: int | None = None,
     n_hidden: int = 128,
@@ -187,13 +197,15 @@ def persist_panel(
     rng = np.random.default_rng(int(seed))
 
     with sscm.num_threads(nt):
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_sscm_panel_input(data, layer=layer)
         N, G = pm.n_obs, pm.n_vars
         K = int(n_genes)
-        if K < 1 or K > G:
-            raise ValueError(f"n_genes={K} must be in [1, n_vars={G}]")
         if N < 2:
             raise ValueError(f"PERSIST requires N >= 2 cells, got N={N}")
+
+        base_cand = _resolve_candidate_indices(pm, candidate_genes)
+        if K < 1 or K > len(base_cand):
+            raise ValueError(f"n_genes={K} must be in [1, len(candidate_genes)={len(base_cand)}]")
 
         y_int, classes = _resolve_labels(pm, labels)
         is_supervised = y_int is not None
@@ -202,12 +214,13 @@ def persist_panel(
         _, col_vars = pm.X_norm.mean_var(axis=0, correction=1)
         vars_f64 = np.asarray(col_vars, dtype=np.float64).ravel()
 
-        if n_candidates is not None and int(n_candidates) < G:
+        if n_candidates is not None and int(n_candidates) < len(base_cand):
             G_c = max(K, int(n_candidates))
-            cand_idx = np.sort(np.argsort(-vars_f64, kind="mergesort")[:G_c]).astype(np.int64)
+            top_in_base = np.sort(np.argsort(-vars_f64[base_cand], kind="mergesort")[:G_c])
+            cand_idx = np.ascontiguousarray(base_cand[top_in_base], dtype=np.int64)
         else:
-            cand_idx = np.arange(G, dtype=np.int64)
-            G_c = G
+            cand_idx = base_cand
+            G_c = len(cand_idx)
 
         if is_supervised:
             assert classes is not None
@@ -234,8 +247,11 @@ def persist_panel(
         lr_base = float(lr)
         wd = 1e-4
 
+        lim = sscm.get_decode_limit()
+        sup_budget = min(8 << 20, max(lim // 2, B_eff * max(G_c, G_t, 1) * 4)) if isinstance(lim, int) else (8 << 20)
+
         # Bounded <= 8 MB super-batch decode buffers (zero full-matrix densification; row slices are C-contiguous!)
-        s1_mult = max(1, min((N + B_eff - 1) // B_eff, (8 << 20) // max(B_eff * max(G_c, G_t, 1) * 4, 1)))
+        s1_mult = max(1, min((N + B_eff - 1) // B_eff, sup_budget // max(B_eff * max(G_c, G_t, 1) * 4, 1)))
         S1_rows = min(N, s1_mult * B_eff)
         xb_stage1 = np.empty((S1_rows, G_c), dtype=np.float32)
         yb_stage1 = (
@@ -272,14 +288,14 @@ def persist_panel(
                     s_rows = np.ascontiguousarray(perm[s0 : min(s0 + S1_rows, N)], dtype=np.int64)
                     s_len = len(s_rows)
                     xb_sup = xb_stage1 if s_len == S1_rows else xb_stage1[:s_len]
-                    M.to_dense(X_bin_cand[s_rows]._core_view(force_f64=False), xb_sup, M.OK_F32, False, nt)
+                    _decode_sscm_into(X_bin_cand[s_rows], xb_sup, force_f64=False, nt=nt)
                     if is_supervised:
                         assert y_int is not None
                         yb_sup = np.ascontiguousarray(y_int[s_rows], dtype=np.int32)
                     else:
                         assert Y_norm_tgt is not None
                         yb_sup = yb_stage1 if s_len == S1_rows else yb_stage1[:s_len]
-                        M.to_dense(Y_norm_tgt[s_rows]._core_view(force_f64=False), yb_sup, M.OK_F32, False, nt)
+                        _decode_sscm_into(Y_norm_tgt[s_rows], yb_sup, force_f64=False, nt=nt)
 
                     for j0 in range(0, s_len, B_eff):
                         j1 = min(j0 + B_eff, s_len)
@@ -316,7 +332,8 @@ def persist_panel(
         scratch2 = np.empty(s2_len, dtype=np.float32)
         dummy_mfix = np.empty(1, dtype=np.float32)
 
-        s2_mult = max(1, min((N + B_eff - 1) // B_eff, (8 << 20) // max(B_eff * max(G_sub, G_t, 1) * 4, 1)))
+        s2_budget = min(8 << 20, max(lim // 2, B_eff * max(G_sub, G_t, 1) * 4)) if isinstance(lim, int) else (8 << 20)
+        s2_mult = max(1, min((N + B_eff - 1) // B_eff, s2_budget // max(B_eff * max(G_sub, G_t, 1) * 4, 1)))
         S2_rows = min(N, s2_mult * B_eff)
         xb_stage2 = np.empty((S2_rows, G_sub), dtype=np.float32)
         yb_stage2 = (
@@ -341,14 +358,14 @@ def persist_panel(
                 s_rows = np.ascontiguousarray(perm[s0 : min(s0 + S2_rows, N)], dtype=np.int64)
                 s_len = len(s_rows)
                 xb_sup = xb_stage2 if s_len == S2_rows else xb_stage2[:s_len]
-                M.to_dense(X_bin_sub[s_rows]._core_view(force_f64=False), xb_sup, M.OK_F32, False, nt)
+                _decode_sscm_into(X_bin_sub[s_rows], xb_sup, force_f64=False, nt=nt)
                 if is_supervised:
                     assert y_int is not None
                     yb_sup = np.ascontiguousarray(y_int[s_rows], dtype=np.int32)
                 else:
                     assert Y_norm_tgt is not None
                     yb_sup = yb_stage2 if s_len == S2_rows else yb_stage2[:s_len]
-                    M.to_dense(Y_norm_tgt[s_rows]._core_view(force_f64=False), yb_sup, M.OK_F32, False, nt)
+                    _decode_sscm_into(Y_norm_tgt[s_rows], yb_sup, force_f64=False, nt=nt)
 
                 for j0 in range(0, s_len, B_eff):
                     j1 = min(j0 + B_eff, s_len)
@@ -386,14 +403,14 @@ def persist_panel(
                 s_rows = np.ascontiguousarray(perm[s0 : min(s0 + S2_rows, N)], dtype=np.int64)
                 s_len = len(s_rows)
                 xb_sup = xb_stage2 if s_len == S2_rows else xb_stage2[:s_len]
-                M.to_dense(X_bin_sub[s_rows]._core_view(force_f64=False), xb_sup, M.OK_F32, False, nt)
+                _decode_sscm_into(X_bin_sub[s_rows], xb_sup, force_f64=False, nt=nt)
                 if is_supervised:
                     assert y_int is not None
                     yb_sup = np.ascontiguousarray(y_int[s_rows], dtype=np.int32)
                 else:
                     assert Y_norm_tgt is not None
                     yb_sup = yb_stage2 if s_len == S2_rows else yb_stage2[:s_len]
-                    M.to_dense(Y_norm_tgt[s_rows]._core_view(force_f64=False), yb_sup, M.OK_F32, False, nt)
+                    _decode_sscm_into(Y_norm_tgt[s_rows], yb_sup, force_f64=False, nt=nt)
 
                 for j0 in range(0, s_len, B_eff):
                     j1 = min(j0 + B_eff, s_len)
@@ -419,14 +436,14 @@ def persist_panel(
             s_rows = np.arange(s0, min(s0 + S2_rows, N), dtype=np.int64)
             s_len = len(s_rows)
             xb_sup = xb_stage2 if s_len == S2_rows else xb_stage2[:s_len]
-            M.to_dense(X_bin_sub[s_rows]._core_view(force_f64=False), xb_sup, M.OK_F32, False, nt)
+            _decode_sscm_into(X_bin_sub[s_rows], xb_sup, force_f64=False, nt=nt)
             if is_supervised:
                 assert y_int is not None
                 yb_sup = np.ascontiguousarray(y_int[s_rows], dtype=np.int32)
             else:
                 assert Y_norm_tgt is not None
                 yb_sup = yb_stage2 if s_len == S2_rows else yb_stage2[:s_len]
-                M.to_dense(Y_norm_tgt[s_rows]._core_view(force_f64=False), yb_sup, M.OK_F32, False, nt)
+                _decode_sscm_into(Y_norm_tgt[s_rows], yb_sup, force_f64=False, nt=nt)
 
             b_loss, b_aux = _C.persist_select_step_f32(
                 xb_sup, yb_sup, M_hard, p2, m2, v2, scratch2 if s_len <= B_eff else np.empty(
