@@ -15,10 +15,16 @@ import sscm
 from sscm_methods.markers import genebasis_panel, persist_panel, scmer_panel
 from sscm_methods.markers.manifold import (
     _C,
+    _TileSlabStore,
+    _build_scmer_reference_edges,
+    _c11_knn_euclidean,
     _sample_random_knn_graph,
+    _scmer_pseudo_grad,
+    _solve_scmer_global_kkt,
     minkowski_graph_discrepancy,
     scmer_laplacian_gradient,
 )
+from sscm_methods.markers.neural_panel import _extract_distinct_panel_from_theta
 
 
 # ------------------------------------------------------------------------------------------------
@@ -543,3 +549,360 @@ def test_non_sscm_inputs_rejected_with_type_error() -> None:
             fn(dense, n_genes=4)
         with pytest.raises(TypeError, match="SSCM-backed"):
             fn(adata_csr, n_genes=4)
+
+
+# ------------------------------------------------------------------------------------------------
+# 5. Adversarial Audit Tests: C11 Numerical Gradients, KKT & Monotonicity, Streaming, Views, Edge Cases
+# ------------------------------------------------------------------------------------------------
+
+
+def test_c11_knn_exact_under_high_norm_tight_clusters_and_massive_ties() -> None:
+    """`knn_euclidean_f32` matches float64 brute-force kNN exactly on tight high-norm clusters and >50 ties."""
+    rng = np.random.default_rng(2027)
+    X = np.empty((180, 16), dtype=np.float32)
+    X[:90] = rng.uniform(4.0, 9.0, size=16).astype(np.float32)
+    X[90:] = rng.uniform(0.5, 3.0, size=16).astype(np.float32)
+    # Tight 1e-4 perturbation around high-norm cluster centers (would cancel completely in float32 sgemm!)
+    X_tight = np.ascontiguousarray((X + rng.normal(0.0, 1e-4, size=X.shape).astype(np.float32))[rng.permutation(180)])
+    # Also force 60 exact duplicate rows (> k + 24) to stress tie-breaking
+    X_ties = X_tight.copy()
+    X_ties[10:70] = X_ties[10]
+
+    for mat in (X_tight, X_ties):
+        idx_1, _ = _c11_knn_euclidean(mat, 6, 1)
+        idx_8, _ = _c11_knn_euclidean(mat, 6, 8)
+        ref = _dense_exact_knn(mat, 6)
+        np.testing.assert_array_equal(idx_1, ref)
+        np.testing.assert_array_equal(idx_8, ref)
+
+
+def test_tile_slab_store_tiny_cache_budget_streaming_equivalence() -> None:
+    """`_TileSlabStore` with tiny cache budget streams on-the-fly with 0-ULP / <1e-6 parity vs RAM cache."""
+    X_sscm, counts = _make_planted_manifold_counts(n_obs=140, n_manifold_genes=10, n_noise_genes=54, seed=61)
+    # Inject unexpressed zero columns to test zero-column slab handling in both cached & streaming modes
+    counts[:, [0, 19, 63]] = 0
+    counts[:, 1] = np.maximum(counts[:, 1], 1)
+    X_sscm = _make_sscm_from_counts(counts)
+    lib = np.asarray(X_sscm.sum(axis=1), dtype=np.float64)
+    X_f32 = np.log1p(X_sscm.astype(np.float64) * (1e4 / lib)[:, None]).astype(np.float32)
+
+    store_cached = _TileSlabStore(X_f32, slab_cols=16, n_threads=4, cache_budget_bytes=128 << 20)
+    store_stream = _TileSlabStore(X_f32, slab_cols=16, n_threads=4, cache_budget_bytes=128)
+    assert store_cached.cached_slabs is not None
+    assert store_stream.cached_slabs is None
+
+    knn = _sample_random_knn_graph(140, k=5, seed=13)
+    for p in (1, 2, 3, 4, 5):
+        m_c = store_cached.minkowski_lag(knn, p)
+        m_s = store_stream.minkowski_lag(knn, p)
+        np.testing.assert_allclose(m_s, m_c, rtol=0.0, atol=1e-13)
+        assert np.all(m_c[[0, 19, 63]] == 0.0)
+
+    rng = np.random.default_rng(61)
+    iu, iv = np.triu_indices(140, k=1)
+    sel = np.sort(rng.choice(len(iu), size=350, replace=False))
+    eu, ev = iu[sel].astype(np.int32), iv[sel].astype(np.int32)
+    alpha = rng.normal(0.0, 1.0, size=350)
+    ip = np.ascontiguousarray(np.searchsorted(eu, np.arange(141)), dtype=np.int64)
+    r_vec = np.ascontiguousarray(np.bincount(eu, weights=alpha, minlength=140) + np.bincount(ev, weights=alpha, minlength=140))
+    g_c = store_cached.laplacian_quadform(ip, ev, alpha, r_vec)
+    g_s = store_stream.laplacian_quadform(ip, ev, alpha, r_vec)
+    np.testing.assert_allclose(g_s, g_c, rtol=0.0, atol=1e-13)
+    assert np.all(g_c[[0, 19, 63]] == 0.0)
+
+    cols = np.array([63, 1, 19, 12, 0, 35], dtype=np.int64)
+    np.testing.assert_array_equal(store_stream.extract_cols(cols), store_cached.extract_cols(cols))
+    b1, b2 = np.empty(140, dtype=np.float32), np.empty(140, dtype=np.float32)
+    for col in (0, 1, 19, 42):
+        store_cached.extract_single_col_into(col, b1)
+        store_stream.extract_single_col_into(col, b2)
+        np.testing.assert_array_equal(b2, b1)
+
+    # End-to-end streaming equivalence under tight decode_limit for both geneBasis and SCMER
+    gb_c = genebasis_panel(X_sscm, n_genes=8, k=5, seed=61, n_threads=4)
+    sc_c = scmer_panel(X_sscm, n_genes=8, k=8, seed=61, n_threads=4)
+    with sscm.decode_limit(32_768):
+        gb_s = genebasis_panel(X_sscm, n_genes=8, k=5, seed=61, n_threads=4)
+        sc_s = scmer_panel(X_sscm, n_genes=8, k=8, seed=61, n_threads=4)
+    np.testing.assert_array_equal(gb_s.selected_indices, gb_c.selected_indices)
+    np.testing.assert_allclose(gb_s.scores["score"].to_numpy(), gb_c.scores["score"].to_numpy(), atol=1e-6)
+    np.testing.assert_array_equal(sc_s.selected_indices, sc_c.selected_indices)
+    np.testing.assert_allclose(sc_s.scores["score"].to_numpy(), sc_c.scores["score"].to_numpy(), atol=1e-6)
+
+
+def test_genebasis_stat_types_candidate_formats_and_n_genes_extremes() -> None:
+    """Test `stat_type` variants (`idle`, `sd`, `zscore`, `norm_rand`), `candidate_genes` types, and `n_genes` bounds."""
+    X_sscm, counts = _make_planted_manifold_counts(n_obs=120, n_manifold_genes=10, n_noise_genes=30, seed=19)
+    var_names = [f"gene_{i:03d}" for i in range(counts.shape[1])]
+    adata = ad.AnnData(X=X_sscm, var=pd.DataFrame(index=var_names))
+
+    for st in ("idle", "sd", "zscore", "norm_rand"):
+        r = genebasis_panel(adata, n_genes=6, k=5, stat_type=st, seed=19, n_threads=2)
+        assert len(r.selected_indices) == 6
+        assert len(set(r.selected_indices)) == 6
+        assert np.all(np.isfinite(r.scores["score"].to_numpy()))
+
+    # Arbitrary-order string gene names, integer indices, and boolean mask
+    sub_idx = np.array([25, 3, 14, 0, 31, 7, 19, 2], dtype=np.int64)
+    sub_names = [var_names[i] for i in sub_idx]
+    bool_mask = np.zeros(counts.shape[1], dtype=bool)
+    bool_mask[sub_idx] = True
+
+    r_int = genebasis_panel(adata, n_genes=5, k=4, candidate_genes=sub_idx, seed=5, n_threads=2)
+    r_str = genebasis_panel(adata, n_genes=5, k=4, candidate_genes=sub_names, seed=5, n_threads=2)
+    r_bool = genebasis_panel(adata, n_genes=5, k=4, candidate_genes=bool_mask, seed=5, n_threads=2)
+    np.testing.assert_array_equal(r_int.selected_indices, r_str.selected_indices)
+    np.testing.assert_array_equal(np.sort(r_int.selected_indices), np.sort(r_bool.selected_indices))
+
+    # Edge cases: n_genes = 1 and n_genes == len(candidate_genes)
+    r_one = genebasis_panel(adata, n_genes=1, k=4, candidate_genes=sub_names[:1], seed=5, n_threads=2)
+    assert len(r_one.selected_indices) == 1 and r_one.selected_indices[0] == sub_idx[0]
+
+    r_all = genebasis_panel(adata, n_genes=len(sub_idx), k=4, candidate_genes=sub_names, seed=5, n_threads=2)
+    assert len(r_all.selected_indices) == len(sub_idx)
+    assert set(r_all.selected_indices) == set(sub_idx)
+
+
+def test_scmer_active_set_reentry_kkt_and_strict_objective_monotonicity() -> None:
+    """Verify inactive KKT-violating genes re-enter the active set, global KKT holds, and objective is monotonic."""
+    X_sscm, counts = _make_planted_manifold_counts(n_obs=120, n_manifold_genes=8, n_noise_genes=42, seed=202)
+    N, G = counts.shape
+    lib = np.asarray(X_sscm.sum(axis=1), dtype=np.float64)
+    X_norm = np.log1p(X_sscm.astype(np.float64) * (1e4 / lib)[:, None]).astype(np.float32)
+    slab_store = _TileSlabStore(X_norm, slab_cols=32, n_threads=4)
+
+    X_pca = X_norm.toarray()[:, :12]
+    eu, ev, p_tilde, gamma, ip_A, idx_A = _build_scmer_reference_edges(X_pca, k=8, seed=202, n_threads=4)
+
+    # Adversarially initialize active support ONLY on noise genes (8..15), leaving planted manifold genes (0..7) at 0!
+    w_bad_init = np.zeros(G, dtype=np.float64)
+    w_bad_init[8:16] = 0.5
+    l1, l2 = 0.015, 1e-3
+
+    w_opt, grad_all, obj_final, obj_hist = _solve_scmer_global_kkt(
+        slab_store, w_bad_init, eu, ev, p_tilde, gamma, ip_A, idx_A,
+        l1=l1, l2=l2, target_k=8, max_iter=150, n_threads=4,
+    )
+    # Objective must be strictly non-increasing at every OWL-QN step across outer working-set updates!
+    assert len(obj_hist) >= 3
+    assert bool(np.all(np.diff(obj_hist) <= 1e-12)), f"Non-monotonic SCMER objective: {obj_hist}"
+    assert abs(obj_final - obj_hist[-1]) < 1e-12
+
+    # Global KKT optimality across ALL G genes (active w_g > 0 AND inactive w_g == 0)
+    pg_all = _scmer_pseudo_grad(w_opt, grad_all, l1)
+    assert float(np.max(np.abs(pg_all))) < 1e-5
+    assert bool(np.all(grad_all[w_opt == 0.0] + l1 >= -1e-5))
+    # True manifold genes dropped at init must have re-entered with positive weights!
+    assert int(np.sum(w_opt[:8] > 1e-4)) >= 4
+
+    # Check l1_penalty extremes (huge l1 -> 0 nonzeros; l1=0 -> many nonzeros; n_genes=1 and n_genes=G_cand)
+    sub_cands = list(range(18))
+    for k_req, l1_arg in [(1, None), (18, None), (7, 1e4), (7, 0.0)]:
+        r = scmer_panel(X_sscm, n_genes=k_req, k=6, l1_penalty=l1_arg, candidate_genes=sub_cands, max_iter=60, seed=9, n_threads=2)
+        assert len(r.selected_indices) == k_req
+        assert len(set(r.selected_indices)) == k_req
+        assert set(r.selected_indices).issubset(set(sub_cands))
+        assert bool(np.all(np.diff(r.extra["objective_history"]) <= 1e-12))
+
+
+@pytest.mark.parametrize("is_supervised", [1, 0])
+def test_persist_c11_stage1_and_stage2_finite_difference_gradients(is_supervised: int) -> None:
+    """Finite-difference gradient verification (< 1e-4) for C11 PERSIST Stage 1 & Stage 2 (CE & Hurdle)."""
+    rng = np.random.default_rng(31415 + is_supervised)
+    B, G_c, K, H = 14, 8, 3, 6
+    # Use G_t = 7 (O_dim = 14, not divisible by 4) for Hurdle so both ARM NEON float32x4 and scalar tail run!
+    O_dim = 4 if is_supervised else 14
+    X_bin = (rng.random((B, G_c)) > 0.35).astype(np.float32)
+    y_arg = (
+        rng.integers(0, O_dim, size=B, dtype=np.int32)
+        if is_supervised
+        else np.where(rng.random((B, O_dim // 2)) > 0.35, rng.uniform(0.4, 2.8, size=(B, O_dim // 2)), 0.0).astype(np.float32)
+    )
+    eps = np.float32(4e-3)  # Optimal central-FD step for float32 (~eps_f32^(1/3))
+
+    # --- Stage 1 (`persist_eliminate_step_f32`): alpha, W1, b1, W2, b2, Wh, bh ---
+    n_p1 = G_c + G_c * H + H + H * H + H + H * O_dim + O_dim
+    p1 = rng.normal(0.0, 0.25, size=n_p1).astype(np.float32)
+    off_b1 = G_c + G_c * H
+    off_b2 = off_b1 + H + H * H
+    # Keep pre-activations strictly away from ReLU 0-kink so objective is C^infty around p1
+    p1[off_b1 : off_b1 + H] = 1.6
+    p1[off_b2 : off_b2 + H] = 1.6
+    m1 = np.zeros(n_p1, dtype=np.float32)
+    v1 = np.zeros(n_p1, dtype=np.float32)
+    sc1 = np.zeros(n_p1 + G_c + G_c * H + 5 * B * H + B * O_dim, dtype=np.float32)
+    p1_orig = p1.copy()
+
+    _C.persist_eliminate_step_f32(
+        X_bin, y_arg, p1, m1, v1, sc1, B, G_c, H, O_dim, is_supervised, 1,
+        0.75, 0.25, 0.0, 0.0, 0.0, 77777, 2,
+    )
+    g1_analytic = sc1[:n_p1].copy().astype(np.float64)
+    g1_fd = np.empty(n_p1, dtype=np.float64)
+    for idx in range(n_p1):
+        pp = p1_orig.copy(); pp[idx] += eps
+        pm = p1_orig.copy(); pm[idx] -= eps
+        tl_p, pl_p = _C.persist_eliminate_step_f32(
+            X_bin, y_arg, pp, m1, v1, sc1, B, G_c, H, O_dim, is_supervised, 1,
+            0.75, 0.25, 0.0, 0.0, 0.0, 77777, 2,
+        )
+        tl_m, pl_m = _C.persist_eliminate_step_f32(
+            X_bin, y_arg, pm, m1, v1, sc1, B, G_c, H, O_dim, is_supervised, 1,
+            0.75, 0.25, 0.0, 0.0, 0.0, 77777, 2,
+        )
+        g1_fd[idx] = ((tl_p + pl_p) - (tl_m + pl_m)) / (float(pp[idx]) - float(pm[idx]))
+
+    rel_err1 = np.max(np.abs(g1_analytic - g1_fd)) / max(np.max(np.abs(g1_fd)), 1e-8)
+    assert rel_err1 < 1e-4, f"Stage 1 (sup={is_supervised}) FD rel_err={rel_err1:.3e}"
+
+    # --- Stage 2 (`persist_select_step_f32`): Theta (with dup_lambda > 0), W1, b1, W2, b2, Wh, bh ---
+    n_p2 = K * G_c + K * H + H + H * H + H + H * O_dim + O_dim
+    p2 = rng.normal(0.0, 0.25, size=n_p2).astype(np.float32)
+    off2_b1 = K * G_c + K * H
+    off2_b2 = off2_b1 + H + H * H
+    p2[off2_b1 : off2_b1 + H] = 1.6
+    p2[off2_b2 : off2_b2 + H] = 1.6
+    # Boost column 0 in Theta so col_p[0] > 1.0 strictly away from the max(0, col_p - 1) kink!
+    p2[: K * G_c].reshape(K, G_c)[:, 0] = 1.8
+    m2 = np.zeros(n_p2, dtype=np.float32)
+    v2 = np.zeros(n_p2, dtype=np.float32)
+    sc2 = np.zeros(n_p2 + 3 * K * G_c + G_c + 2 * B * K + 5 * B * H + B * O_dim, dtype=np.float32)
+    dummy = np.zeros(1, dtype=np.float32)
+    p2_orig = p2.copy()
+
+    _C.persist_select_step_f32(
+        X_bin, y_arg, dummy, p2, m2, v2, sc2, B, G_c, K, H, O_dim, is_supervised,
+        0, 0, 1, 0.70, 0.35, 0.0, 0.0, 0.0, 88888, 2,
+    )
+    g2_analytic = sc2[:n_p2].copy().astype(np.float64)
+    g2_fd = np.empty(n_p2, dtype=np.float64)
+    for idx in range(n_p2):
+        pp = p2_orig.copy(); pp[idx] += eps
+        pm = p2_orig.copy(); pm[idx] -= eps
+        tl_p, dl_p = _C.persist_select_step_f32(
+            X_bin, y_arg, dummy, pp, m2, v2, sc2, B, G_c, K, H, O_dim, is_supervised,
+            0, 0, 1, 0.70, 0.35, 0.0, 0.0, 0.0, 88888, 2,
+        )
+        tl_m, dl_m = _C.persist_select_step_f32(
+            X_bin, y_arg, dummy, pm, m2, v2, sc2, B, G_c, K, H, O_dim, is_supervised,
+            0, 0, 1, 0.70, 0.35, 0.0, 0.0, 0.0, 88888, 2,
+        )
+        g2_fd[idx] = ((tl_p + dl_p) - (tl_m + dl_m)) / (float(pp[idx]) - float(pm[idx]))
+
+    rel_err2 = np.max(np.abs(g2_analytic - g2_fd)) / max(np.max(np.abs(g2_fd)), 1e-8)
+    assert rel_err2 < 1e-4, f"Stage 2 (sup={is_supervised}) FD rel_err={rel_err2:.3e}"
+
+
+def test_persist_stage2_deduplication_slot_alignment_and_k_near_gsub() -> None:
+    """Verify Stage 2 deduplication preserves slot alignment under extreme collapse and when k == G_sub."""
+    # All 4 slots collapse onto gene 2 at tiny temperature where exp() underflows runner-up probs to 0.0!
+    theta = np.full((4, 6), -50.0, dtype=np.float32)
+    theta[0, 2] = 10.0; theta[0, 4] = -5.0   # runner-up 4
+    theta[1, 2] = 25.0; theta[1, 1] = -2.0   # highest confidence -> wins gene 2!
+    theta[2, 2] = 15.0; theta[2, 5] = -3.0   # 2nd confidence -> must pick runner-up 5 (not index 0!)
+    theta[3, 2] = 12.0; theta[3, 3] = -4.0   # 3rd confidence -> must pick runner-up 3!
+
+    chosen, probs, M_hard = _extract_distinct_panel_from_theta(theta, 4, tau_final=1e-3)
+    assert len(set(chosen)) == 4
+    # Slot 1 won gene 2; slot 2 won 5; slot 3 won 3; slot 0 won 4 — each kept in its own slot index!
+    np.testing.assert_array_equal(chosen, np.array([4, 2, 5, 3], dtype=np.int64))
+    for s in range(4):
+        assert M_hard[s, chosen[s]] == 1.0 and M_hard[s].sum() == 1.0
+    assert probs[1] > 0.99
+
+    # End-to-end persist_panel when k == G_sub - 1 and k == G_sub
+    X_sscm, counts = _make_planted_manifold_counts(n_obs=80, n_manifold_genes=6, n_noise_genes=8, seed=108)
+    labels = np.arange(80) % 3
+    for k_req in (13, 14):
+        for y in (labels, None):
+            r = persist_panel(
+                X_sscm, n_genes=k_req, labels=y, n_hidden=32,
+                eliminate_epochs=6, select_epochs=10, batch_size=64, seed=108, n_threads=2,
+            )
+            assert len(r.selected_indices) == k_req
+            assert len(set(r.selected_indices)) == k_req
+            assert set(r.selected_indices).issubset(set(range(counts.shape[1])))
+
+
+def test_sscm_views_transposed_log1p_anndata_layers_and_thread_determinism() -> None:
+    """Verify permuted 2D views, `X.T`, lazy `log1p`, `AnnData` `.layers['counts']`, and `n_threads` determinism."""
+    rng = np.random.default_rng(404)
+    _, counts = _make_planted_manifold_counts(n_obs=120, n_manifold_genes=10, n_noise_genes=35, seed=404)
+    counts[:, [1, 22, 44]] = 0  # include all-zero columns
+    counts[:, 0] = np.maximum(counts[:, 0], 1)
+    X_full = _make_sscm_from_counts(counts)
+
+    row_idx = rng.choice(120, size=90, replace=False)
+    col_idx = rng.choice(45, size=32, replace=False)
+    sub_counts = counts[np.ix_(row_idx, col_idx)]
+
+    X_fresh = _make_sscm_from_counts(sub_counts)
+    X_view = X_full[row_idx[:, None], col_idx]
+    X_trans = _make_sscm_from_counts(sub_counts.T).T
+    lib_sub = np.asarray(X_fresh.sum(axis=1), dtype=np.float64)
+    X_log1p = np.log1p(X_view.astype(np.float64) * (1e4 / lib_sub)[:, None])
+
+    var_names = [f"V_{j:02d}" for j in range(45)]
+    obs_df = pd.DataFrame({"grp": [f"g_{i % 3}" for i in range(120)]}, index=[f"c_{i}" for i in range(120)])
+    adata_layers = ad.AnnData(
+        X=sp.csr_matrix(counts, dtype=np.float32),
+        layers={"counts": X_full},
+        obs=obs_df,
+        var=pd.DataFrame(index=var_names),
+    )[row_idx, col_idx]
+
+    cand_local = [28, 3, 17, 0, 24, 11, 8, 19, 5, 14, 21, 2]
+    labels_sub = np.asarray(adata_layers.obs["grp"])
+
+    for fn, kw in [
+        (genebasis_panel, dict(n_genes=6, k=5, candidate_genes=cand_local, seed=42)),
+        (scmer_panel, dict(n_genes=6, k=6, candidate_genes=cand_local, max_iter=60, seed=42)),
+        (persist_panel, dict(n_genes=6, labels=labels_sub, candidate_genes=cand_local, n_hidden=32, eliminate_epochs=8, select_epochs=12, batch_size=64, seed=42)),
+        (persist_panel, dict(n_genes=6, labels=None, candidate_genes=cand_local, n_hidden=32, eliminate_epochs=8, select_epochs=12, batch_size=64, seed=42)),
+    ]:
+        r_fresh_1 = fn(X_fresh, n_threads=1, **kw)
+        r_fresh_8 = fn(X_fresh, n_threads=8, **kw)
+        r_view = fn(X_view, n_threads=4, **kw)
+        r_trans = fn(X_trans, n_threads=4, **kw)
+        r_log1p = fn(X_log1p, n_threads=4, **kw)
+
+        kw_ad = dict(kw)
+        if kw_ad.get("labels") is not None:
+            kw_ad["labels"] = "grp"
+        r_adata = fn(adata_layers, n_threads=4, **kw_ad)
+
+        for other in (r_fresh_8, r_view, r_trans, r_log1p, r_adata):
+            np.testing.assert_array_equal(other.selected_indices, r_fresh_1.selected_indices)
+            np.testing.assert_allclose(
+                other.scores["score"].to_numpy(), r_fresh_1.scores["score"].to_numpy(), rtol=1e-6, atol=1e-6
+            )
+        # Strict 0-ULP / 1e-13 thread determinism (n_threads=1 vs n_threads=8)
+        np.testing.assert_allclose(
+            r_fresh_8.scores["score"].to_numpy(), r_fresh_1.scores["score"].to_numpy(), rtol=0.0, atol=1e-13
+        )
+        assert r_adata.selected_genes == [var_names[col_idx[i]] for i in r_fresh_1.selected_indices]
+
+
+def test_degenerate_all_zero_constant_and_large_counts_inputs() -> None:
+    """Verify graceful finite behavior on all-zero matrices, constant columns, and large counts >= 500."""
+    rng = np.random.default_rng(909)
+    X_all_zero = _make_sscm_from_counts(np.zeros((45, 20), dtype=np.int32))
+    X_const_700 = _make_sscm_from_counts(np.full((45, 20), 700, dtype=np.int32))
+
+    c_large = rng.integers(0, 1500, size=(60, 28), dtype=np.int32)
+    c_large[:, :4] = 0
+    c_large[:, 4:8] = 650
+    X_large = _make_sscm_from_counts(c_large)
+
+    for X_deg in (X_all_zero, X_const_700, X_large):
+        y_deg = np.arange(X_deg.shape[0]) % 3
+        for fn, kw in [
+            (genebasis_panel, dict(n_genes=5, k=4, seed=42, n_threads=4)),
+            (scmer_panel, dict(n_genes=5, k=4, max_iter=40, seed=42, n_threads=4)),
+            (persist_panel, dict(n_genes=5, labels=y_deg, n_hidden=24, eliminate_epochs=4, select_epochs=6, seed=42, n_threads=4)),
+            (persist_panel, dict(n_genes=5, labels=None, n_hidden=24, eliminate_epochs=4, select_epochs=6, seed=42, n_threads=4)),
+        ]:
+            res = fn(X_deg, **kw)
+            assert len(res.selected_indices) == 5
+            assert len(set(res.selected_indices)) == 5
+            assert bool(np.all(np.isfinite(res.scores["score"].to_numpy())))

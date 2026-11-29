@@ -20,25 +20,30 @@ import scipy.linalg
 import scipy.sparse as sp
 import sscm
 from sscm._lib import M
-from sscm.linalg import _tile_grouped_col_slabs
+from sscm.linalg import _svd_flip, _tile_grouped_col_slabs
 
 from .._core.build_ext import load_or_build_c_module
 from .._input import PanelResult, PreparedMatrix, prepare_matrix
 
 _C = load_or_build_c_module("_c_manifold_neural", "c_manifold_neural.c")
 
+_MAX_SLAB_COLS = 512
+
+
+def _extract_sscm_target(data: Any, *, layer: str | None = None) -> Any:
+    if hasattr(data, "n_obs") and hasattr(data, "n_vars") and hasattr(data, "obs"):
+        if layer is not None:
+            return data.layers[layer]
+        layers = getattr(data, "layers", {})
+        if "counts" in layers and isinstance(layers["counts"], (sscm.SSCMMatrix, sscm.Store)):
+            return layers["counts"]
+        return data.X
+    return data
+
 
 def _validate_sscm_input(data: Any, *, layer: str | None = None) -> None:
     """Enforce SSCM-backed inputs (`SSCMMatrix`, `Store`, lazy SSCM expression, or SSCM-backed `AnnData`)."""
-    raw_obj = data
-    if hasattr(data, "n_obs") and hasattr(data, "n_vars") and hasattr(data, "obs"):
-        if layer is not None:
-            raw_obj = data.layers[layer]
-        elif "counts" in getattr(data, "layers", {}) and not isinstance(data.X, sscm.SSCMMatrix):
-            raw_obj = data.layers["counts"]
-        else:
-            raw_obj = data.X
-
+    raw_obj = _extract_sscm_target(data, layer=layer)
     is_sscm = (
         isinstance(raw_obj, (sscm.SSCMMatrix, sscm.Store))
         or (hasattr(raw_obj, "_store") and hasattr(raw_obj, "pipeline"))
@@ -48,6 +53,145 @@ def _validate_sscm_input(data: Any, *, layer: str | None = None) -> None:
             "sscm_methods requires an SSCM-backed input (`sscm.SSCMMatrix`, `sscm.Store`, lazy SSCM "
             f"expression, or `AnnData` backed by `SSCMMatrix`), got {type(raw_obj).__name__}."
         )
+
+
+def _recover_raw_sscm_view(mat: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
+    """Recover zero-copy raw integer count `SSCMMatrix` view from a lazy transformed `SSCMMatrix`."""
+    base_raw = sscm.SSCMMatrix(mat._store, dtype=np.int32)
+    if mat._multi is not None:
+        base_ridx = np.empty(mat._base_rows, dtype=np.int64)
+        for p_idx in range(mat._multi.n_pipes):
+            out_r = mat._multi.formula_out_rows[p_idx]
+            base_ridx[out_r] = mat._multi.formula_store_rows[p_idx]
+        base_raw = base_raw[base_ridx]
+        if mat._col_idx is not None:
+            base_raw = base_raw[:, mat._col_idx]
+    else:
+        if mat._row_idx is not None:
+            base_raw = base_raw[mat._row_idx]
+        if mat._col_idx is not None:
+            base_raw = base_raw[:, mat._col_idx]
+    if mat._T:
+        base_raw = base_raw.T
+    return base_raw
+
+
+def _prepare_sscm_panel_input(data: Any, *, layer: str | None = None) -> PreparedMatrix:
+    """Validate and prepare SSCM input, handling lazy `log1p`/transformed views and `Store` layers cleanly."""
+    _validate_sscm_input(data, layer=layer)
+    is_adata = hasattr(data, "n_obs") and hasattr(data, "n_vars") and hasattr(data, "obs")
+    raw_obj = _extract_sscm_target(data, layer=layer)
+
+    if isinstance(raw_obj, sscm.SSCMMatrix) and not raw_obj.is_identity:
+        clean_raw = _recover_raw_sscm_view(raw_obj)
+        pm = prepare_matrix(clean_raw)
+        if is_adata:
+            pm.obs = data.obs
+            pm.obs_names = np.asarray(data.obs_names)
+            pm.var_names = np.asarray(data.var_names)
+        return pm
+
+    if is_adata and isinstance(raw_obj, sscm.Store):
+        pm = prepare_matrix(raw_obj)
+        pm.obs = data.obs
+        pm.obs_names = np.asarray(data.obs_names)
+        pm.var_names = np.asarray(data.var_names)
+        return pm
+
+    return prepare_matrix(data, layer=layer)
+
+
+def _decode_sscm_into(
+    X_sub: sscm.SSCMMatrix,
+    out_buf: np.ndarray,
+    *,
+    force_f64: bool,
+    nt: int,
+) -> None:
+    """Decode `X_sub` directly into C-contiguous `out_buf` (`float32` or `float64`), supporting `_T`, `_multi`, and offsets."""
+    if out_buf.size == 0:
+        return
+    ok_tag = M.OK_F64 if force_f64 else M.OK_F32
+    if X_sub._multi is None and not X_sub.has_offset:
+        if not X_sub._T:
+            M.to_dense(X_sub._core_view(force_f64=force_f64), out_buf, ok_tag, False, nt)
+        else:
+            M.to_dense(X_sub._base_matrix()._core_view(force_f64=force_f64), out_buf, ok_tag, True, nt)
+    else:
+        X_sub.toarray(out=out_buf)
+
+
+def _pca_sscm(
+    X: sscm.SSCMMatrix,
+    n_components: int,
+    seed: int,
+    nt: int,
+) -> np.ndarray:
+    """Compute compressed SSCM PCA (`float32[N, k]`), supporting transposed `X._T` views seamlessly."""
+    N, G = int(X.shape[0]), int(X.shape[1])
+    k = int(n_components)
+    if not X._T or G > 8192:
+        pca_res = sscm.linalg.pca(
+            X,
+            n_components=k,
+            gram_dtype="float64",
+            random_state=int(seed),
+            dtype=np.float32,
+        )
+        return np.ascontiguousarray(pca_res.X_pca, dtype=np.float32)
+
+    lim = sscm.get_decode_limit()
+    row_budget = min(64 << 20, max(lim // 2, G * 8)) if isinstance(lim, int) else (64 << 20)
+    step_r = max(1, min(N, row_budget // max(G * 8, 1)))
+    panel = np.empty((step_r, G), dtype=np.float64)
+    gram = np.zeros((G, G), dtype=np.float64)
+    col_sum = np.zeros(G, dtype=np.float64)
+    for r0 in range(0, N, step_r):
+        r1 = min(r0 + step_r, N)
+        cur_n = r1 - r0
+        p_view = panel if cur_n == step_r else panel[:cur_n]
+        _decode_sscm_into(X[r0:r1], p_view, force_f64=True, nt=nt)
+        col_sum += p_view.sum(axis=0)
+        gram += p_view.T @ p_view
+
+    col_mean = col_sum / float(N)
+    dof = float(max(N - 1, 1))
+    cov = (gram - float(N) * np.outer(col_mean, col_mean)) / dof
+    cov = 0.5 * (cov + cov.T)
+    _, evecs = scipy.linalg.eigh(cov, subset_by_index=(G - k, G - 1))
+    vt = evecs[:, ::-1].T.copy()
+    scores = np.asarray(X @ vt.T, dtype=np.float64) - (col_mean @ vt.T)[None, :]
+    scores, _ = _svd_flip(scores, vt, u_based_decision=False)
+    return np.ascontiguousarray(scores, dtype=np.float32)
+
+
+def _build_col_slabs(
+    X: sscm.SSCMMatrix,
+    slab_cols: int,
+    elem_sz: int = 4,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Build bounded `[N, B]` (`B <= 512`) column slabs honoring `decode_limit` and additive offsets."""
+    N, G = int(X.shape[0]), int(X.shape[1])
+    if G == 0:
+        return []
+    lim = sscm.get_decode_limit()
+    if isinstance(lim, int):
+        max_by_lim = max(1, lim // max(N * elem_sz, 1))
+        b_max = max(1, min(int(slab_cols), _MAX_SLAB_COLS, int(max_by_lim), G))
+    else:
+        b_max = max(1, min(int(slab_cols), _MAX_SLAB_COLS, G))
+
+    specs = _tile_grouped_col_slabs(X, b_max)
+    if X.has_offset:
+        covered = np.zeros(G, dtype=bool)
+        for out_pos, _ in specs:
+            covered[out_pos] = True
+        if not np.all(covered):
+            missing = np.flatnonzero(~covered).astype(np.int64)
+            for p in range(0, len(missing), b_max):
+                sub = np.ascontiguousarray(missing[p : p + b_max], dtype=np.int64)
+                specs.append((sub, sub))
+    return specs
 
 
 def _resolve_candidate_indices(
@@ -125,11 +269,11 @@ class _TileSlabStore:
         self.X = X_norm_f32
         self.N, self.G = int(X_norm_f32.shape[0]), int(X_norm_f32.shape[1])
         self.nt = max(1, int(n_threads))
-        self.slab_specs = _tile_grouped_col_slabs(X_norm_f32, int(slab_cols))
+        self.slab_specs = _build_col_slabs(X_norm_f32, int(slab_cols), elem_sz=4)
 
         lim = sscm.get_decode_limit()
         eff_budget = min(cache_budget_bytes, lim // 2) if isinstance(lim, int) else cache_budget_bytes
-        total_slab_bytes = self.N * self.G * 4
+        total_slab_bytes = sum(self.N * len(sel) * 4 for _, sel in self.slab_specs)
 
         self.cached_slabs: list[np.ndarray] | None = None
         self.cached_pos: list[np.ndarray] | None = None
@@ -138,12 +282,12 @@ class _TileSlabStore:
         if total_slab_bytes <= eff_budget and self.G > 0:
             slabs: list[np.ndarray] = []
             pos_list: list[np.ndarray] = []
-            slab_of_col = np.empty(self.G, dtype=np.int32)
-            off_of_col = np.empty(self.G, dtype=np.int32)
+            slab_of_col = np.full(self.G, -1, dtype=np.int32)
+            off_of_col = np.zeros(self.G, dtype=np.int32)
             for s_idx, (out_pos, sel_cols) in enumerate(self.slab_specs):
                 b = len(sel_cols)
                 buf = np.empty((self.N, b), dtype=np.float32)
-                M.to_dense(self.X[:, sel_cols]._core_view(force_f64=False), buf, M.OK_F32, False, self.nt)
+                _decode_sscm_into(self.X[:, sel_cols], buf, force_f64=False, nt=self.nt)
                 pos_c = np.ascontiguousarray(out_pos, dtype=np.int64)
                 slabs.append(buf)
                 pos_list.append(pos_c)
@@ -156,7 +300,9 @@ class _TileSlabStore:
     def minkowski_lag(self, knn_idx: np.ndarray, p: int) -> np.ndarray:
         N, G = self.N, self.G
         k = int(knn_idx.shape[1])
-        out = np.empty(G, dtype=np.float64)
+        out = np.zeros(G, dtype=np.float64)
+        if not self.slab_specs:
+            return out
         if self.cached_slabs is not None and self.cached_pos is not None:
             _C.minkowski_lag_slabs_f32(
                 self.cached_slabs, self.cached_pos, knn_idx, out, N, G, k, int(p), self.nt
@@ -169,7 +315,7 @@ class _TileSlabStore:
         for out_pos, sel_cols in self.slab_specs:
             b = len(sel_cols)
             vb = slab_buf if b == max_b else np.empty((N, b), dtype=np.float32)
-            M.to_dense(self.X[:, sel_cols]._core_view(force_f64=False), vb, M.OK_F32, False, self.nt)
+            _decode_sscm_into(self.X[:, sel_cols], vb, force_f64=False, nt=self.nt)
             tb = tmp_out[:b]
             _C.minkowski_lag_slab_f32(vb, knn_idx, tb, N, b, k, int(p), self.nt)
             out[out_pos] = tb
@@ -183,7 +329,9 @@ class _TileSlabStore:
         r_vec: np.ndarray,
     ) -> np.ndarray:
         N, G = self.N, self.G
-        out = np.empty(G, dtype=np.float64)
+        out = np.zeros(G, dtype=np.float64)
+        if not self.slab_specs:
+            return out
         if self.cached_slabs is not None and self.cached_pos is not None:
             _C.laplacian_quadform_slabs_f32(
                 self.cached_slabs, self.cached_pos, indptr, indices, alpha_data, r_vec, out, N, G, self.nt
@@ -196,7 +344,7 @@ class _TileSlabStore:
         for out_pos, sel_cols in self.slab_specs:
             b = len(sel_cols)
             vb = slab_buf if b == max_b else np.empty((N, b), dtype=np.float32)
-            M.to_dense(self.X[:, sel_cols]._core_view(force_f64=False), vb, M.OK_F32, False, self.nt)
+            _decode_sscm_into(self.X[:, sel_cols], vb, force_f64=False, nt=self.nt)
             tb = tmp_out[:b]
             _C.laplacian_quadform_slab(vb, indptr, indices, alpha_data, r_vec, tb, N, b, 0, self.nt)
             out[out_pos] = tb
@@ -205,11 +353,14 @@ class _TileSlabStore:
     def extract_single_col_into(self, col_idx: int, dest_1d: np.ndarray) -> None:
         if self.cached_slabs is not None and self._col_loc is not None:
             s_id = int(self._col_loc[0][col_idx])
-            off = int(self._col_loc[1][col_idx])
-            dest_1d[:] = self.cached_slabs[s_id][:, off]
+            if s_id < 0:
+                dest_1d.fill(0.0)
+            else:
+                off = int(self._col_loc[1][col_idx])
+                dest_1d[:] = self.cached_slabs[s_id][:, off]
             return
         tmp = np.empty((self.N, 1), dtype=np.float32)
-        M.to_dense(self.X[:, [int(col_idx)]]._core_view(force_f64=False), tmp, M.OK_F32, False, self.nt)
+        _decode_sscm_into(self.X[:, [int(col_idx)]], tmp, force_f64=False, nt=self.nt)
         dest_1d[:] = tmp[:, 0]
 
     def extract_cols(self, cols: np.ndarray) -> np.ndarray:
@@ -222,9 +373,13 @@ class _TileSlabStore:
             s_ids = self._col_loc[0][cols_i64]
             offs = self._col_loc[1][cols_i64]
             for j in range(m):
-                out[:, j] = self.cached_slabs[int(s_ids[j])][:, int(offs[j])]
+                s_id = int(s_ids[j])
+                if s_id < 0:
+                    out[:, j] = 0.0
+                else:
+                    out[:, j] = self.cached_slabs[s_id][:, int(offs[j])]
             return out
-        M.to_dense(self.X[:, cols_i64]._core_view(force_f64=False), out, M.OK_F32, False, self.nt)
+        _decode_sscm_into(self.X[:, cols_i64], out, force_f64=False, nt=self.nt)
         return out
 
 
@@ -299,7 +454,7 @@ def genebasis_panel(
         raise ValueError(f"stat_type must be 'idle', 'sd', 'zscore', or 'norm_rand', got {stat_type!r}")
 
     with sscm.num_threads(nt):
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_sscm_panel_input(data, layer=layer)
         N = pm.n_obs
         if N < 2 or k < 1 or k >= N:
             raise ValueError(f"Require N >= 2 and 1 <= k < N, got N={N}, k={k}")
@@ -314,14 +469,8 @@ def genebasis_panel(
         n_pcs_eff = max(1, min(int(n_pcs), N - 1, G_cand))
 
         # 1. True kNN graph from compressed SSCM PCA
-        pca_res = sscm.linalg.pca(
-            X_cand_norm,
-            n_components=n_pcs_eff,
-            gram_dtype="float64",
-            random_state=int(seed),
-            dtype=np.float32,
-        )
-        knn_true, _ = _c11_knn_euclidean(pca_res.X_pca, int(k), nt)
+        X_pca_true = _pca_sscm(X_cand_norm, n_pcs_eff, int(seed), nt)
+        knn_true, _ = _c11_knn_euclidean(X_pca_true, int(k), nt)
 
         # 2. Tile-Column float32 slabs + baseline True Minkowski L_p discrepancies
         X_cand_f32 = X_cand_norm.astype(np.float32)
@@ -354,7 +503,10 @@ def genebasis_panel(
 
         for step in range(P):
             if step > 0:
-                slab_store.extract_single_col_into(int(chosen_local[step - 1]), X_panel[:, step - 1])
+                prev_g = int(chosen_local[step - 1])
+                slab_store.extract_single_col_into(prev_g, X_panel[:, step - 1])
+                if stat_type == "zscore" and inv_scale is not None:
+                    X_panel[:, step - 1] *= np.float32(inv_scale[prev_g])
                 emb = _project_panel_pcs(X_panel, step, int(n_pcs))
                 knn_sel, _ = _c11_knn_euclidean(emb, int(k), nt)
                 d_sel = slab_store.minkowski_lag(knn_sel, int(p_minkowski))
@@ -374,7 +526,10 @@ def genebasis_panel(
             pick_d_sel[step] = float(d_sel[best_g])
 
         # Final panel graph after adding the P-th gene
-        slab_store.extract_single_col_into(int(chosen_local[P - 1]), X_panel[:, P - 1])
+        last_g = int(chosen_local[P - 1])
+        slab_store.extract_single_col_into(last_g, X_panel[:, P - 1])
+        if stat_type == "zscore" and inv_scale is not None:
+            X_panel[:, P - 1] *= np.float32(inv_scale[last_g])
         emb_final = _project_panel_pcs(X_panel, P, int(n_pcs))
         knn_final, _ = _c11_knn_euclidean(emb_final, int(k), nt)
         d_final = slab_store.minkowski_lag(knn_final, int(p_minkowski))
@@ -465,17 +620,19 @@ def scmer_laplacian_gradient(
         return store.laplacian_quadform(indptr, indices, dat, r_vec)
 
     X64 = X_norm if X_norm.dtype == np.dtype("float64") else X_norm.astype(np.float64)
-    slab_specs = _tile_grouped_col_slabs(X64, int(slab_cols))
+    out = np.zeros(G, dtype=np.float64)
+    slab_specs = _build_col_slabs(X64, int(slab_cols), elem_sz=8)
+    if not slab_specs:
+        return out
     max_b = max(len(sel) for _, sel in slab_specs)
     slab_buf = np.empty((N, max_b), dtype=np.float64)
     tmp_out = np.empty(max_b, dtype=np.float64)
-    out = np.empty(G, dtype=np.float64)
 
     with sscm.num_threads(nt):
         for out_pos, sel_cols in slab_specs:
             b = len(sel_cols)
             vb = slab_buf if b == max_b else np.empty((N, b), dtype=np.float64)
-            M.to_dense(X64[:, sel_cols]._core_view(force_f64=True), vb, M.OK_F64, False, nt)
+            _decode_sscm_into(X64[:, sel_cols], vb, force_f64=True, nt=nt)
             tb = tmp_out[:b]
             _C.laplacian_quadform_slab(vb, indptr, indices, dat, r_vec, tb, N, b, 1, nt)
             out[out_pos] = tb
@@ -606,8 +763,9 @@ def _owlqn_subspace_solve(
     max_steps: int,
     n_threads: int,
     tol: float = 1e-6,
-) -> tuple[np.ndarray, float, np.ndarray]:
-    """Run L-BFGS (`m=10`) OWL-QN on working set `X_work` (`float32[N, W]`, `W <= 512`)."""
+    obj_trace: list[float] | None = None,
+) -> tuple[np.ndarray, float, np.ndarray, int]:
+    """Run L-BFGS (`m=10`) OWL-QN on working set `X_work` (`float32[N, W]`)."""
     N, W = X_work.shape
     M_edges = len(edge_u)
     w = w_sub_init.copy()
@@ -655,11 +813,14 @@ def _owlqn_subspace_solve(
 
     obj, grad_s = eval_loss_and_grad(w, True)
     assert grad_s is not None
+    if obj_trace is not None and len(obj_trace) == 0:
+        obj_trace.append(float(obj))
 
     s_hist: list[np.ndarray] = []
     y_hist: list[np.ndarray] = []
     rho_hist: list[float] = []
     m_hist = 10
+    steps_done = 0
 
     for _ in range(max_steps):
         pg = _scmer_pseudo_grad(w, grad_s, l1)
@@ -696,7 +857,6 @@ def _owlqn_subspace_solve(
         step_sz = 1.0
         accepted = False
         w_new = w
-        obj_new = obj
         for _ls in range(20):
             w_cand = np.maximum(0.0, w + step_sz * direction)
             dw = w_cand - w
@@ -707,22 +867,36 @@ def _owlqn_subspace_solve(
             cand_obj, _ = eval_loss_and_grad(w_cand, False)
             if cand_obj <= obj + 1e-4 * dir_deriv:
                 w_new = w_cand
-                obj_new = cand_obj
                 accepted = True
                 break
             step_sz *= 0.5
 
         if not accepted:
-            # Fallback small steepest pseudo-gradient step
-            w_cand = np.maximum(0.0, w - (0.1 / max(pg_inf, 1.0)) * pg)
-            cand_obj, _ = eval_loss_and_grad(w_cand, False)
-            if cand_obj >= obj:
+            # Reset stale curvature history and backtrack along steepest pseudo-gradient `-pg`
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+            sd_dir = -pg / max(pg_inf, 1.0)
+            sd_step = 1.0
+            for _sd in range(32):
+                w_cand = np.maximum(0.0, w + sd_step * sd_dir)
+                dw = w_cand - w
+                dir_deriv = float(np.dot(pg, dw))
+                if dir_deriv >= 0.0:
+                    sd_step *= 0.5
+                    continue
+                cand_obj, _ = eval_loss_and_grad(w_cand, False)
+                if cand_obj <= obj + 1e-4 * dir_deriv and cand_obj < obj:
+                    w_new = w_cand
+                    accepted = True
+                    break
+                sd_step *= 0.5
+            if not accepted:
                 break
-            w_new = w_cand
-            obj_new = cand_obj
 
         obj_eval, grad_new = eval_loss_and_grad(w_new, True)
         assert grad_new is not None
+        steps_done += 1
         s_k = w_new - w
         y_k = grad_new - grad_s
         sy = float(np.dot(s_k, y_k))
@@ -739,12 +913,14 @@ def _owlqn_subspace_solve(
         w = w_new
         obj = obj_eval
         grad_s = grad_new
-        if rel_drop < 1e-11 and float(np.max(np.abs(_scmer_pseudo_grad(w, grad_s, l1)))) <= tol:
+        if obj_trace is not None:
+            obj_trace.append(float(obj))
+        if rel_drop < 1e-12 and float(np.max(np.abs(_scmer_pseudo_grad(w, grad_s, l1)))) <= tol:
             break
 
     # Ensure `alpha` reflects final `w`
     _, _ = eval_loss_and_grad(w, True)
-    return w, obj, alpha
+    return w, obj, alpha, steps_done
 
 
 def _solve_scmer_global_kkt(
@@ -761,7 +937,7 @@ def _solve_scmer_global_kkt(
     target_k: int,
     max_iter: int,
     n_threads: int,
-) -> tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
     """Working-set OWL-QN with exact all-gene C11 slabbed Laplacian KKT verification."""
     N, G = slab_store.N, slab_store.G
     M_edges = len(edge_u)
@@ -799,34 +975,32 @@ def _solve_scmer_global_kkt(
         return obj, grad_s
 
     obj, grad_all = all_gene_eval(w)
-    work_cap = min(G, max(4 * target_k, 128), 384)
-    n_outer = max(1, min(4, (max_iter + 19) // 25))
-    inner_steps = max(10, max_iter // n_outer)
+    obj_trace: list[float] = [float(obj)]
+    work_cap = min(G, max(min(4 * target_k, 384), 2 * target_k, 128))
+    total_budget = max(1, int(max_iter))
+    inner_chunk = max(12, min(35, total_budget))
+    steps_used = 0
+    kkt_tol = 1e-6
 
-    work_mask = np.zeros(G, dtype=bool)
-    for _ in range(n_outer):
+    while steps_used < total_budget:
         pg_all = _scmer_pseudo_grad(w, grad_all, l1)
-        viol = np.flatnonzero(pg_all < -1e-5)
-        if len(viol) == 0 and np.max(np.abs(pg_all)) <= 1e-5:
+        if float(np.max(np.abs(pg_all))) <= kkt_tol:
             break
 
-        work_mask |= (w > 0.0)
-        if len(viol) > 0:
-            top_v = viol[np.argsort(pg_all[viol])[:work_cap]]
+        # Keep 100% of strictly positive weights so subspace objective == global objective!
+        work_mask = w > 0.0
+        inact_viol = np.flatnonzero((~work_mask) & (pg_all < -kkt_tol))
+        if len(inact_viol) > 0:
+            top_v = inact_viol[np.argsort(pg_all[inact_viol])[:work_cap]]
             work_mask[top_v] = True
-        if int(work_mask.sum()) < min(G, 2 * target_k):
-            extra = np.argsort(grad_all)[: min(G, 2 * target_k)]
+        if not np.any(work_mask):
+            extra = np.argsort(grad_all)[: min(G, max(2 * target_k, 16))]
             work_mask[extra] = True
 
         work_idx = np.flatnonzero(work_mask)
-        if len(work_idx) > 512:
-            # Prioritize active + strongest negative gradients within slab width
-            priority = np.where(w[work_idx] > 0.0, -1e9 - w[work_idx], grad_all[work_idx])
-            keep = np.argsort(priority)[:512]
-            work_idx = np.sort(work_idx[keep])
-
         X_work = slab_store.extract_cols(work_idx)
-        w_sub, _, _ = _owlqn_subspace_solve(
+        rem_steps = min(inner_chunk, total_budget - steps_used)
+        w_sub, _, _, used = _owlqn_subspace_solve(
             X_work,
             w[work_idx],
             edge_u,
@@ -837,15 +1011,20 @@ def _solve_scmer_global_kkt(
             indices_A,
             l1,
             l2,
-            inner_steps,
+            rem_steps,
             n_threads,
+            tol=kkt_tol,
+            obj_trace=obj_trace,
         )
         w[work_idx] = w_sub
         obj, grad_all = all_gene_eval(w)
-        if float(np.max(np.abs(_scmer_pseudo_grad(w, grad_all, l1)))) <= 1e-5:
+        if float(np.max(np.abs(_scmer_pseudo_grad(w, grad_all, l1)))) <= kkt_tol:
             break
+        if used == 0:
+            break
+        steps_used += used
 
-    return w, grad_all, obj
+    return w, grad_all, obj, np.asarray(obj_trace, dtype=np.float64)
 
 
 def scmer_panel(
@@ -869,11 +1048,10 @@ def scmer_panel(
     - Exact C11 Graph-Laplacian slabbed gradients `(X**2).T @ r - 2 * diag(X.T @ A @ X)` across all genes.
     """
     t0 = time.perf_counter()
-    _validate_sscm_input(data, layer=layer)
     nt = max(1, int(n_threads))
 
     with sscm.num_threads(nt):
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_sscm_panel_input(data, layer=layer)
         N = pm.n_obs
         if N < 3 or k < 1 or k >= N:
             raise ValueError(f"Require N >= 3 and 1 <= k < N, got N={N}, k={k}")
@@ -895,15 +1073,9 @@ def scmer_panel(
 
         n_pcs_eff = max(1, min(int(n_pcs), N - 1, G_cand, max(2, N // 6)))
 
-        pca_res = sscm.linalg.pca(
-            X_cand_norm,
-            n_components=n_pcs_eff,
-            gram_dtype="float64",
-            random_state=int(seed),
-            dtype=np.float32,
-        )
+        X_pca_ref = _pca_sscm(X_cand_norm, n_pcs_eff, int(seed), nt)
         edge_u, edge_v, p_tilde, gamma, indptr_A, indices_A = _build_scmer_reference_edges(
-            pca_res.X_pca, int(k), int(seed), nt
+            X_pca_ref, int(k), int(seed), nt
         )
 
         X_cand_f32 = X_cand_norm.astype(np.float32)
@@ -915,7 +1087,7 @@ def scmer_panel(
 
         if l1_penalty is not None:
             chosen_l1 = max(0.0, float(l1_penalty))
-            w_opt, grad_final, obj_final = _solve_scmer_global_kkt(
+            w_opt, grad_final, obj_final, obj_history = _solve_scmer_global_kkt(
                 slab_store, w_zero, edge_u, edge_v, p_tilde, gamma,
                 indptr_A, indices_A, chosen_l1, l2, P, int(max_iter), nt
             )
@@ -943,8 +1115,8 @@ def scmer_panel(
                 lo = hi * 0.2
 
             # Fast subspace screening pool for bisection probes, followed by exact global KKT solve
-            w_pool_sz = min(G_cand, max(4 * P, 160), 384)
-            pool_idx = np.sort(np.argsort(-neg_g0)[:w_pool_sz])
+            w_pool_sz = min(G_cand, max(min(4 * P, 384), P + max(64, P // 2), 160))
+            pool_idx = np.sort(np.argsort(-neg_g0, kind="mergesort")[:w_pool_sz])
             X_pool = slab_store.extract_cols(pool_idx)
             tune_steps = max(15, min(int(max_iter) // 3, 22))
 
@@ -954,7 +1126,7 @@ def scmer_panel(
 
             def _probe_l1(l1_val: float, w_seed_pool: np.ndarray) -> int:
                 nonlocal best_w_pool, best_l1, best_gap
-                wp, objp, _ = _owlqn_subspace_solve(
+                wp, objp, _, _ = _owlqn_subspace_solve(
                     X_pool, w_seed_pool, edge_u, edge_v, p_tilde, gamma,
                     indptr_A, indices_A, l1_val, l2, tune_steps, nt
                 )
@@ -993,14 +1165,19 @@ def scmer_panel(
             w_seed_full = np.zeros(G_cand, dtype=np.float64)
             w_seed_full[pool_idx] = best_w_pool
             polish_iters = max(30, min(int(max_iter), 60))
-            w_opt, grad_final, obj_final = _solve_scmer_global_kkt(
+            w_opt, grad_final, obj_final, obj_history = _solve_scmer_global_kkt(
                 slab_store, w_seed_full, edge_u, edge_v, p_tilde, gamma,
-                indptr_A, indices_A, chosen_l1, l2, P, polish_iters if l1_penalty is None else int(max_iter), nt
+                indptr_A, indices_A, chosen_l1, l2, P, polish_iters, nt
             )
 
-    # Rank candidate genes: strictly positive weights descending first, then strongest negative gradient
-    ranking_score = np.where(w_opt > 1e-12, w_opt + 1.0, -grad_final * 1e-6)
-    top_local = np.argsort(-ranking_score, kind="mergesort")[:P]
+    # Scale-free lexicographic rank: positive weights descending first, then strongest negative gradient
+    is_pos_w = w_opt > 1e-12
+    top_local = np.lexsort((
+        np.arange(G_cand, dtype=np.int64),
+        grad_final,
+        -w_opt,
+        ~is_pos_w,
+    ))[:P]
 
     selected_indices = cand_idx[top_local]
     selected_genes = [str(pm.var_names[i]) for i in selected_indices]
@@ -1027,6 +1204,7 @@ def scmer_panel(
             "l1_penalty": float(chosen_l1),
             "l2_penalty": float(l2),
             "final_objective": float(obj_final),
+            "objective_history": obj_history,
             "nnz_weights": int(np.sum(w_opt > 1e-10)),
             "weights_all": w_opt,
             "grad_smooth_all": grad_final,
