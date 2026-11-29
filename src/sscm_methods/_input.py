@@ -1,7 +1,8 @@
-"""Zero-copy matrix input normalization and structured result types for `sscm_methods`.
+"""Zero-copy SSCM-only input validation and structured result types for `sscm_methods`.
 
-Accepts `sscm.SSCMMatrix`, `sscm.Store`, `anndata.AnnData`, `scipy.sparse` matrices, or `numpy.ndarray`
-inputs seamlessly, preserving zero-copy `SSCMMatrix` views whenever an SSCM-backed matrix is supplied.
+Strictly accepts SSCM-backed inputs (`sscm.SSCMMatrix`, `sscm.Store`, lazy SSCM transform views,
+or `anndata.AnnData` whose `.X` / `.layers[layer]` is an `SSCMMatrix`). Non-SSCM matrices (e.g.
+`scipy.sparse` CSR/CSC or `numpy.ndarray`) are rejected with a clear `TypeError`.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
 import sscm
 
 
@@ -58,13 +58,13 @@ def prepare_matrix(
 
     raw_obj = data
     if hasattr(data, "n_obs") and hasattr(data, "n_vars") and hasattr(data, "obs"):
-        # AnnData-like container
+        # AnnData-like container (must hold an SSCMMatrix in `.layers[layer]`, `.layers['counts']`, or `.X`)
         obs_df = data.obs
         obs_names = np.asarray(data.obs_names)
         var_names = np.asarray(data.var_names)
         if layer is not None:
             raw_obj = data.layers[layer]
-        elif "counts" in getattr(data, "layers", {}) and not isinstance(data.X, sscm.SSCMMatrix):
+        elif "counts" in getattr(data, "layers", {}) and isinstance(data.layers["counts"], sscm.SSCMMatrix):
             raw_obj = data.layers["counts"]
         else:
             raw_obj = data.X
@@ -81,16 +81,12 @@ def prepare_matrix(
             X_raw = X_raw[raw_obj._row_idx]
         if getattr(raw_obj, "_col_idx", None) is not None:
             X_raw = X_raw[:, raw_obj._col_idx]
-    elif sp.issparse(raw_obj):
-        csr = raw_obj.tocsr()
-        st = sscm.encode_csr(csr)
-        X_raw = sscm.SSCMMatrix(st, dtype=np.int32)
     else:
-        arr = np.asarray(raw_obj)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D count matrix, got shape={arr.shape}")
-        st = sscm.encode_dense(arr)
-        X_raw = sscm.SSCMMatrix(st, dtype=np.int32)
+        raise TypeError(
+            f"sscm_methods strictly requires an SSCM-backed matrix (sscm.SSCMMatrix, sscm.Store, "
+            f"or AnnData backed by SSCMMatrix), got {type(raw_obj).__name__}. "
+            f"Convert inputs via `sscm.from_scipy(...)` or `sscm.read_h5ad(...)` first."
+        )
 
     n_obs, n_vars = int(X_raw.shape[0]), int(X_raw.shape[1])
     lib_sizes = np.asarray(X_raw.sum(axis=1), dtype=np.float64).reshape(-1)

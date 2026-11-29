@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sscm-methods"
 version = "0.1.0"
-description = "High-performance single-cell differential expression, marker panel selection, and post-clustering inference powered by SSCM"
+description = "Private SSCM-native differential expression, marker panel selection, and post-clustering inference"
 readme = "README.md"
 requires-python = ">=3.11"
+classifiers = [
+    "Private :: Do Not Upload",
+]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
