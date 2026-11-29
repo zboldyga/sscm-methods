@@ -764,13 +764,84 @@ static double sm_satterthwaite_dof(
 
     double two_I = sum_w2 - 2.0 * sum_wb + tr_hk2;
     double inv_cc = InvH[c_col * p + c_col];
-    double df_min = (n_act > p) ? (double)(n_act - p) : 2.0;
-    if (df_min < 2.0) df_min = 2.0;
+    double df_min = (n_act > p) ? (double)(n_act - p) : 1.0;
+    if (df_min < 1.0) df_min = 1.0;
+    if (df_min > dof_max) df_min = dof_max;
     if (g_v > 1e-14 && two_I > 1e-14 && inv_cc > 0.0) {
         double df_s = (two_I * inv_cc * inv_cc) / (g_v * g_v);
         return sm_clamp(df_s, df_min, dof_max);
     }
     return dof_max;
+}
+
+/* Exact analytical derivative 2 * d(ell_REML)/d(rho) at rho > 0 for machine-precision root polish. */
+static int woodbury_reml_score_rho(
+    const double *G_mat,
+    const double *b_vec,
+    double q_val,
+    double m_tot,
+    const double *m_d,
+    const double *y_d,
+    const double *c_dp,
+    int D,
+    int p,
+    double rho,
+    double *out_score
+) {
+    double dof = m_tot - (double)p;
+    if (dof <= 0.0) return -1;
+    double A[64 * 64];
+    double L[64 * 64];
+    double r[64];
+    double beta[64];
+    double sol[64];
+    memcpy(A, G_mat, (size_t)(p * p) * sizeof(double));
+    memcpy(r, b_vec, (size_t)p * sizeof(double));
+    double q_rho = q_val;
+    for (int d = 0; d < D; d++) {
+        double md = m_d[d];
+        if (md <= 0.0) continue;
+        double alpha = rho / (1.0 + md * rho);
+        double yd = y_d[d];
+        q_rho -= alpha * yd * yd;
+        const double *cd = c_dp + d * p;
+        for (int i = 0; i < p; i++) {
+            r[i] -= alpha * yd * cd[i];
+            double aci = alpha * cd[i];
+            for (int j = i; j < p; j++) A[i * p + j] -= aci * cd[j];
+        }
+    }
+    for (int i = 0; i < p; i++) {
+        for (int j = 0; j < i; j++) A[i * p + j] = A[j * p + i];
+    }
+    memcpy(L, A, (size_t)(p * p) * sizeof(double));
+    if (sm_chol_f64(L, p) != 0) return -1;
+    sm_chol_solve_f64(L, p, r, beta);
+
+    double r_dot_beta = 0.0;
+    for (int j = 0; j < p; j++) r_dot_beta += r[j] * beta[j];
+    double Q = q_rho - r_dot_beta;
+    if (Q < 1e-15) Q = 1e-15;
+    double sigma2 = Q / dof;
+
+    double quad_res = 0.0;
+    double tr_pen = 0.0;
+    for (int d = 0; d < D; d++) {
+        double md = m_d[d];
+        if (md <= 0.0) continue;
+        double inv_den = 1.0 / (1.0 + md * rho);
+        const double *cd = c_dp + d * p;
+        double c_beta = 0.0;
+        for (int j = 0; j < p; j++) c_beta += cd[j] * beta[j];
+        double ed = (y_d[d] - c_beta) * inv_den;
+        quad_res += ed * ed;
+        sm_chol_solve_f64(L, p, cd, sol);
+        double cd_inv_cd = 0.0;
+        for (int j = 0; j < p; j++) cd_inv_cd += cd[j] * sol[j];
+        tr_pen += md * inv_den - (cd_inv_cd * inv_den * inv_den);
+    }
+    *out_score = (quad_res / sigma2) - tr_pen;
+    return 0;
 }
 
 /* Evaluate exact profiled Woodbury REML log-likelihood at variance ratio rho = tau^2 / sigma^2 >= 0.
@@ -944,7 +1015,7 @@ static void mast_part2_reml_worker(void *vctx, int64_t g, int tid) {
                                 exp(x1), &f1, NULL, NULL, NULL, NULL);
         woodbury_reml_eval_core(G_mat, bg, qg, mg, md, yd, cdp, D, p, ctx->contrast_col,
                                 exp(x2), &f2, NULL, NULL, NULL, NULL);
-        for (int iter = 0; iter < 36; iter++) {
+        for (int iter = 0; iter < 18; iter++) {
             if (f1 < f2) {
                 lo = x1;
                 x1 = x2;
@@ -960,6 +1031,23 @@ static void mast_part2_reml_worker(void *vctx, int64_t g, int tid) {
                 woodbury_reml_eval_core(G_mat, bg, qg, mg, md, yd, cdp, D, p, ctx->contrast_col,
                                         exp(x1), &f1, NULL, NULL, NULL, NULL);
             }
+        }
+        /* Polish root to ~1e-13 via exact analytical REML derivative (immune to Q cancellation noise) */
+        double s_lo = lo - 0.05;
+        double s_hi = hi + 0.05;
+        double g_lo = 0.0, g_hi = 0.0;
+        if (woodbury_reml_score_rho(G_mat, bg, qg, mg, md, yd, cdp, D, p, exp(s_lo), &g_lo) == 0 &&
+            woodbury_reml_score_rho(G_mat, bg, qg, mg, md, yd, cdp, D, p, exp(s_hi), &g_hi) == 0 &&
+            g_lo > 0.0 && g_hi < 0.0) {
+            for (int b_it = 0; b_it < 34; b_it++) {
+                double s_mid = 0.5 * (s_lo + s_hi);
+                double g_mid = 0.0;
+                if (woodbury_reml_score_rho(G_mat, bg, qg, mg, md, yd, cdp, D, p, exp(s_mid), &g_mid) != 0) break;
+                if (g_mid > 0.0) s_lo = s_mid;
+                else s_hi = s_mid;
+            }
+            lo = s_lo;
+            hi = s_hi;
         }
         double cand_rho = exp(0.5 * (lo + hi));
         double cand_ll = -INFINITY;
@@ -1143,8 +1231,23 @@ static void mast_part1_glmer_worker(void *vctx, int64_t g, int tid) {
         }
     }
 
-    /* Final covariance & Satterthwaite DOF */
-    sm_factor_spd_with_ridge(H_marg, p, 1e-9, L_mat);
+    /* Final covariance (using exact observed Cauchy curvature if PD) & Satterthwaite DOF */
+    {
+        double H_obs[64 * 64];
+        memcpy(H_obs, H_marg, (size_t)(p * p) * sizeof(double));
+        for (int j = 0; j < p; j++) {
+            double sj = ctx->prior_scales[j];
+            double s2 = sj * sj;
+            double gj = gamma[j];
+            double denom = s2 + gj * gj;
+            double curv_em = 2.0 / denom;
+            double curv_exact = 2.0 * (s2 - gj * gj) / (denom * denom);
+            H_obs[j * p + j] += (curv_exact - curv_em);
+        }
+        if (sm_chol_f64(memcpy(L_mat, H_obs, (size_t)(p * p) * sizeof(double)), p) != 0) {
+            sm_factor_spd_with_ridge(H_marg, p, 1e-9, L_mat);
+        }
+    }
     sm_chol_inv_f64(L_mat, p, InvH, work_col);
     for (int j = 0; j < p; j++) {
         ctx->gamma_out[g * p + j] = gamma[j];
@@ -1208,7 +1311,7 @@ static double sm_update_nb_phi_lut64(
     double phi = sm_clamp(phi_cur, 0.02, 500.0);
     double *tmp_l1p = (double *)malloc((size_t)N * sizeof(double));
     if (!tmp_l1p) return phi;
-    for (int step = 0; step < 3; step++) {
+    for (int step = 0; step < 12; step++) {
         /* Accumulate sum_{y>0} [psi(y+phi)-psi(phi)] and [psi_1(y+phi)-psi_1(phi)] in 63 FMA ops! */
         double d1_psi = 0.0;
         double d2_psi = 0.0;
@@ -1224,14 +1327,22 @@ static double sm_update_nb_phi_lut64(
                 d2_psi += (double)hv * acc_p1;
             }
         }
-        /* Exact fallback only for rare counts >= 64 */
+        /* Exact <1e-15 continuous fallback for counts >= 64 anchored at phi + 63.0 (> 63 so Bernoulli error < 1e-16) */
         double nz_lin1 = 0.0;
         double nz_lin2 = 0.0;
+        double psi_base63 = 0.0;
+        double tri_base63 = 0.0;
+        int have_base63 = 0;
         for (int32_t k = 0; k < nnz_g; k++) {
             int32_t v = vals_nz[k];
             if (v >= 64) {
-                d1_psi += sm_digamma((double)v + phi) - sm_digamma(phi);
-                d2_psi += sm_trigamma((double)v + phi) - sm_trigamma(phi);
+                if (!have_base63) {
+                    psi_base63 = sm_digamma(phi + 63.0);
+                    tri_base63 = sm_trigamma(phi + 63.0);
+                    have_base63 = 1;
+                }
+                d1_psi += acc_p + (sm_digamma((double)v + phi) - psi_base63);
+                d2_psi += acc_p1 + (sm_trigamma((double)v + phi) - tri_base63);
             }
             double m = mu_tilde[rows_nz[k]];
             double inv_pm = 1.0 / (phi + m);
@@ -1260,7 +1371,7 @@ static double sm_update_nb_phi_lut64(
         if (!(neg_h_u > 1e-6)) neg_h_u = fabs(g_u) + 1.0;
         double du = sm_clamp(g_u / neg_h_u, -0.8, 0.8);
         phi = sm_clamp(phi * exp(du), 0.02, 500.0);
-        if (fabs(du) < 1e-4) break;
+        if (fabs(du) < 1e-11) break;
     }
     free(tmp_l1p);
     return phi;
@@ -1324,12 +1435,13 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
     int32_t *nz_cuts = (int32_t *)malloc((size_t)(D + 1) * sizeof(int32_t));
     double *mu0 = (double *)malloc((size_t)N * sizeof(double));
     double *mu_tilde = (double *)malloc((size_t)N * sizeof(double));
-    double *r_d = (double *)malloc((size_t)D * sizeof(double));
+    double *W_c = (double *)malloc((size_t)D * sizeof(double));
     double *W_d = (double *)malloc((size_t)D * sizeof(double));
     double *u_d = (double *)calloc((size_t)D, sizeof(double));
     double *c_dp = (double *)malloc((size_t)(D * p) * sizeof(double));
-    if (!nz_cuts || !mu0 || !mu_tilde || !r_d || !W_d || !u_d || !c_dp) {
-        free(nz_cuts); free(mu0); free(mu_tilde); free(r_d); free(W_d); free(u_d); free(c_dp);
+    double *c_cp = (double *)malloc((size_t)(D * p) * sizeof(double));
+    if (!nz_cuts || !mu0 || !mu_tilde || !W_c || !W_d || !u_d || !c_dp || !c_cp) {
+        free(nz_cuts); free(mu0); free(mu_tilde); free(W_c); free(W_d); free(u_d); free(c_dp); free(c_cp);
         return;
     }
 
@@ -1338,17 +1450,19 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
     double beta[64];
     memcpy(beta, ctx->beta_init + g * p, (size_t)p * sizeof(double));
 
-    /* Step A: Fast NEBULA-LN stage (closed-form donor conjugate NBLN BLUP + REML variance; warm-starts HL/Laplace) */
+    /* Step A: Fast NEBULA-LN stage (unbiased marginal GLS score + conditional NB log-BLUP REML variance) */
     double alpha = 0.25;
     double sigma2_ln = 0.25;
     double H_marg[64 * 64];
+    double H_cond[64 * 64];
     double L_mat[64 * 64];
     double InvH[64 * 64];
+    double InvHc[64 * 64];
     double grad_b[64];
     double step_b[64];
     double wcol[64];
 
-    int n_ln_iters = (ctx->mode == 0) ? 6 : 3;
+    int n_ln_iters = (ctx->mode == 0) ? 8 : 3;
     for (int it = 0; it < n_ln_iters; it++) {
         for (int64_t i = 0; i < N; i++) {
             const double *zi = ctx->Z_sorted + i * p;
@@ -1360,71 +1474,96 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
         for (int64_t i = 0; i < N; i++) mu0[i] *= ctx->s_sorted[i];
 
         double omega_cur = exp(sigma2_ln) - 1.0;
+        double alpha_tilde = alpha * (1.0 + omega_cur);
         memset(H_marg, 0, (size_t)(p * p) * sizeof(double));
+        memset(H_cond, 0, (size_t)(p * p) * sizeof(double));
         memset(grad_b, 0, (size_t)p * sizeof(double));
 
         for (int d = 0; d < D; d++) {
             int32_t r0 = ctx->donor_cuts[d], r1 = ctx->donor_cuts[d + 1];
             int32_t k0 = nz_cuts[d], k1 = nz_cuts[d + 1];
+            double *cd_gls = c_dp + d * p;
+            double *cd_c = c_cp + d * p;
+            memset(cd_gls, 0, (size_t)p * sizeof(double));
+            memset(cd_c, 0, (size_t)p * sizeof(double));
 
-            /* Closed-form donor sufficient statistics (0 inner Newton iterations!) */
-            double y_til = 0.0;
-            double m_til = 0.0;
-            for (int32_t i = r0; i < r1; i++) {
-                double m = mu0[i];
-                m_til += m / (1.0 + alpha * m);
+            if (r1 <= r0) {
+                W_d[d] = 0.0;
+                W_c[d] = 0.0;
+                u_d[d] = 0.0;
+                continue;
             }
-            for (int32_t k = k0; k < k1; k++) {
-                int32_t row = rows_nz[k];
-                y_til += (double)vals_nz[k] / (1.0 + alpha * mu0[row]);
-            }
 
-            double w_hat = (omega_cur > 1e-6)
-                ? sm_clamp((1.0 + omega_cur * y_til) / (1.0 + omega_cur * m_til), 0.02, 50.0)
-                : 1.0;
-            u_d[d] = log(w_hat);
-
-            double aw = alpha * w_hat;
-            double wd = 0.0;
-            double *cd = c_dp + d * p;
-            memset(cd, 0, (size_t)p * sizeof(double));
-
+            /* 1) Closed-form conditional NB BLUP & marginal GLS sufficient statistics (0 inner Newton iterations!) */
+            double y_c = 0.0, m_c = 0.0;
+            double yd_gls = 0.0, wd_gls = 0.0;
             for (int32_t i = r0; i < r1; i++) {
                 double m0 = mu0[i];
-                double mt = m0 * w_hat;
-                mu_tilde[i] = mt;
-                double w = mt / (1.0 + aw * m0);
-                wd += w;
+                double wc = m0 / (1.0 + alpha * m0);
+                double wg = m0 / (1.0 + alpha_tilde * m0);
+                m_c += wc;
+                wd_gls += wg;
                 const double *zi = ctx->Z_sorted + i * p;
                 for (int j = 0; j < p; j++) {
-                    grad_b[j] -= w * zi[j];
-                    cd[j] += w * zi[j];
-                    double wzi = w * zi[j];
-                    for (int k = j; k < p; k++) H_marg[j * p + k] += wzi * zi[k];
+                    cd_c[j] += wc * zi[j];
+                    cd_gls[j] += wg * zi[j];
+                    double wc_zi = wc * zi[j];
+                    double wg_zi = wg * zi[j];
+                    for (int k = j; k < p; k++) {
+                        H_cond[j * p + k] += wc_zi * zi[k];
+                        H_marg[j * p + k] += wg_zi * zi[k];
+                    }
                 }
             }
             for (int32_t k = k0; k < k1; k++) {
                 int32_t row = rows_nz[k];
-                double qy = (double)vals_nz[k] / (1.0 + aw * mu0[row]);
+                double yv = (double)vals_nz[k];
+                double m0 = mu0[row];
+                y_c += yv / (1.0 + alpha * m0);
+                double qg = yv / (1.0 + alpha_tilde * m0);
+                yd_gls += qg;
                 const double *zi = ctx->Z_sorted + (int64_t)row * p;
-                for (int j = 0; j < p; j++) grad_b[j] += qy * zi[j];
+                for (int j = 0; j < p; j++) grad_b[j] += qg * zi[j];
             }
-            W_d[d] = wd;
-            if (sigma2_ln > 1e-6) {
-                double schur = sigma2_ln / (1.0 + sigma2_ln * wd);
+
+            double w_blup = (omega_cur > 1e-6)
+                ? sm_clamp((1.0 + omega_cur * y_c) / (1.0 + omega_cur * m_c), 0.02, 50.0)
+                : 1.0;
+            u_d[d] = log(w_blup);
+            for (int32_t i = r0; i < r1; i++) mu_tilde[i] = mu0[i] * w_blup;
+
+            double w_gls = (omega_cur > 1e-6)
+                ? ((1.0 + omega_cur * yd_gls) / (1.0 + omega_cur * wd_gls))
+                : 1.0;
+            for (int j = 0; j < p; j++) grad_b[j] -= w_gls * cd_gls[j];
+
+            W_d[d] = wd_gls;
+            W_c[d] = m_c;
+            if (omega_cur > 1e-6) {
+                double schur_g = omega_cur / (1.0 + omega_cur * wd_gls);
                 for (int j = 0; j < p; j++) {
-                    for (int k = j; k < p; k++) H_marg[j * p + k] -= schur * cd[j] * cd[k];
+                    for (int k = j; k < p; k++) H_marg[j * p + k] -= schur_g * cd_gls[j] * cd_gls[k];
+                }
+            }
+            if (sigma2_ln > 1e-6) {
+                double schur_c = sigma2_ln / (1.0 + sigma2_ln * m_c);
+                for (int j = 0; j < p; j++) {
+                    for (int k = j; k < p; k++) H_cond[j * p + k] -= schur_c * cd_c[j] * cd_c[k];
                 }
             }
         }
 
         for (int j = 0; j < p; j++) {
-            for (int k = 0; k < j; k++) H_marg[j * p + k] = H_marg[k * p + j];
+            for (int k = 0; k < j; k++) {
+                H_marg[j * p + k] = H_marg[k * p + j];
+                H_cond[j * p + k] = H_cond[k * p + j];
+            }
             H_marg[j * p + j] += 1e-6;
+            H_cond[j * p + j] += 1e-6;
             grad_b[j] -= 1e-6 * beta[j];
         }
 
-        if (it == 0 || it == 2 || it == 4) {
+        if (it == 0 || it == 2 || it == 5) {
             double phi_new = sm_update_nb_phi_lut64(1.0 / alpha, hist64, rows_nz, vals_nz, nnz_g, mu_tilde, N);
             alpha = 1.0 / phi_new;
         }
@@ -1437,19 +1576,22 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
             double damp = (mstep > 1.5) ? (1.5 / mstep) : 1.0;
             for (int j = 0; j < p; j++) beta[j] = sm_clamp(beta[j] + damp * step_b[j], -20.0, 15.0);
 
-            if (sigma2_ln > 1e-6) {
+            double prev_s2 = sigma2_ln;
+            if (sigma2_ln > 1e-6 && sm_factor_spd_with_ridge(H_cond, p, 1e-8, L_mat) == 0) {
+                sm_chol_inv_f64(L_mat, p, InvHc, wcol);
                 double sum_u2 = 0.0;
                 double denom_mk = 0.0;
                 for (int d = 0; d < D; d++) {
-                    double inv_den = 1.0 / (1.0 + sigma2_ln * W_d[d]);
-                    const double *cd = c_dp + d * p;
+                    if (W_c[d] <= 0.0) continue;
+                    double inv_den = 1.0 / (1.0 + sigma2_ln * W_c[d]);
+                    const double *cd = c_cp + d * p;
                     double btil_inv_btil = 0.0;
                     for (int i = 0; i < p; i++) {
                         double bi = inv_den * cd[i];
-                        for (int j = 0; j < p; j++) btil_inv_btil += bi * InvH[i * p + j] * (inv_den * cd[j]);
+                        for (int j = 0; j < p; j++) btil_inv_btil += bi * InvHc[i * p + j] * (inv_den * cd[j]);
                     }
                     sum_u2 += u_d[d] * u_d[d];
-                    denom_mk += W_d[d] * inv_den - btil_inv_btil;
+                    denom_mk += W_c[d] * inv_den - btil_inv_btil;
                 }
                 if (denom_mk > 1e-8 && sum_u2 > 0.0) {
                     double s2_root = sqrt(sum_u2 / denom_mk);
@@ -1458,12 +1600,13 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
                     sigma2_ln = 0.0;
                 }
             }
-            if (it >= 3 && mstep < 1e-5) break;
+            if (ctx->mode == 0 && it >= 4 && mstep < 1e-5 && fabs(sigma2_ln - prev_s2) < 1e-5) break;
         }
     }
 
     if (ctx->mode == 0) {
-        /* Finalize NEBULA-LN output */
+        /* Finalize NEBULA-LN output using marginal GLS covariance & Satterthwaite DOF */
+        double omega_fin = exp(sigma2_ln) - 1.0;
         sm_factor_spd_with_ridge(H_marg, p, 1e-8, L_mat);
         sm_chol_inv_f64(L_mat, p, InvH, wcol);
         for (int j = 0; j < p; j++) {
@@ -1473,15 +1616,16 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
         }
         ctx->var_re_out[g] = sigma2_ln;
         ctx->alpha_out[g] = alpha;
-        ctx->df_out[g] = sm_satterthwaite_dof(InvH, W_d, c_dp, sigma2_ln, D, p, c_col, (double)(N - p));
-        free(nz_cuts); free(mu0); free(mu_tilde); free(r_d); free(W_d); free(u_d); free(c_dp);
+        ctx->df_out[g] = sm_satterthwaite_dof(InvH, W_d, c_dp, omega_fin, D, p, c_col, (double)(N - p));
+        free(nz_cuts); free(mu0); free(mu_tilde); free(W_c); free(W_d); free(u_d); free(c_dp); free(c_cp);
         return;
     }
 
     /* Step B: Exact `nebula_hl` (mode==1, NB-Gamma h-likelihood) or `nb_glmm_laplace` (mode==2, glmmTMB Laplace) */
-    double tau2 = (sigma2_ln > 1e-5) ? sigma2_ln : 0.02;
+    double tau2 = (sigma2_ln > 1e-5) ? sigma2_ln : 0.05;
+    double dh_z[64];
 
-    for (int outer = 0; outer < 7; outer++) {
+    for (int outer = 0; outer < 14; outer++) {
         for (int64_t i = 0; i < N; i++) {
             const double *zi = ctx->Z_sorted + i * p;
             double s = 0.0;
@@ -1494,16 +1638,25 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
         memset(H_marg, 0, (size_t)(p * p) * sizeof(double));
         memset(grad_b, 0, (size_t)p * sizeof(double));
 
-        double zeta = (tau2 > 1e-6) ? (1.0 / (exp(tau2) - 1.0)) : 1e6;
+        double zeta = (ctx->mode == 1 && tau2 > 1e-6) ? (1.0 / tau2) : 1e6;
 
         for (int d = 0; d < D; d++) {
             int32_t r0 = ctx->donor_cuts[d], r1 = ctx->donor_cuts[d + 1];
             int32_t k0 = nz_cuts[d], k1 = nz_cuts[d + 1];
+            double *cd = c_dp + d * p;
+            memset(cd, 0, (size_t)p * sizeof(double));
+
+            if (r1 <= r0) {
+                W_d[d] = 0.0;
+                u_d[d] = 0.0;
+                continue;
+            }
+
             double u = (tau2 > 1e-6) ? u_d[d] : 0.0;
 
             /* 1D Inner Newton for donor random effect u_d (ZERO cell exp calls inside inner loop!) */
-            if (tau2 > 1e-6 && r1 > r0) {
-                for (int in_it = 0; in_it < 5; in_it++) {
+            if (tau2 > 1e-6) {
+                for (int in_it = 0; in_it < 7; in_it++) {
                     double eu = exp(sm_clamp(u, -10.0, 10.0));
                     double ae = alpha * eu;
                     double f_u = 0.0;
@@ -1523,7 +1676,7 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
                         h_u += (ae * m0 * yv) * (inv_d * inv_d);
                     }
                     if (ctx->mode == 1) {
-                        /* NB-Gamma h-likelihood prior: zeta * (u - exp(u)) */
+                        /* NB-Gamma h-likelihood prior: zeta * (u - exp(u)), zeta = 1 / tau2 */
                         f_u += zeta * (1.0 - eu);
                         h_u += zeta * eu;
                     } else {
@@ -1534,7 +1687,7 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
                     if (!(h_u > 1e-10)) break;
                     double du = sm_clamp(f_u / h_u, -2.5, 2.5);
                     u = sm_clamp(u + du, -8.0, 8.0);
-                    if (fabs(du) < 1e-8) break;
+                    if (fabs(du) < 1e-9) break;
                 }
             } else {
                 u = 0.0;
@@ -1543,22 +1696,32 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
 
             double eu = exp(sm_clamp(u, -10.0, 10.0));
             double ae = alpha * eu;
-            double wd_exp = 0.0;
-            double *cd = c_dp + d * p;
-            memset(cd, 0, (size_t)p * sizeof(double));
+            double wd_obs = 0.0;
+            double dh_sum = 0.0;
+            if (ctx->mode == 2 && tau2 > 1e-6) {
+                memset(dh_z, 0, (size_t)p * sizeof(double));
+            }
 
+            /* Zero/nonzero split for exact observed Hessian W_obs_d + implicit Laplace log-det gradient */
             for (int32_t i = r0; i < r1; i++) {
-                double mt = mu0[i] * eu;
+                double m0 = mu0[i];
+                double mt = m0 * eu;
                 mu_tilde[i] = mt;
-                double inv_d = 1.0 / (1.0 + ae * mu0[i]);
+                double inv_d = 1.0 / (1.0 + ae * m0);
                 double w_exp = mt * inv_d;
-                wd_exp += w_exp;
+                double w_o0 = w_exp * inv_d;
+                wd_obs += w_o0;
                 const double *zi = ctx->Z_sorted + i * p;
                 for (int j = 0; j < p; j++) {
                     grad_b[j] -= w_exp * zi[j];
-                    cd[j] += w_exp * zi[j];
-                    double wzi = w_exp * zi[j];
+                    cd[j] += w_o0 * zi[j];
+                    double wzi = w_o0 * zi[j];
                     for (int k = j; k < p; k++) H_marg[j * p + k] += wzi * zi[k];
+                }
+                if (ctx->mode == 2 && tau2 > 1e-6) {
+                    double dh0 = w_o0 * (1.0 - ae * m0) * inv_d;
+                    dh_sum += dh0;
+                    for (int j = 0; j < p; j++) dh_z[j] += dh0 * zi[j];
                 }
             }
             for (int32_t k = k0; k < k1; k++) {
@@ -1567,16 +1730,34 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
                 double m0 = mu0[row];
                 double inv_d = 1.0 / (1.0 + ae * m0);
                 double qy = yv * inv_d;
+                double dw_obs = (ae * m0 * yv) * (inv_d * inv_d);
+                wd_obs += dw_obs;
                 const double *zi = ctx->Z_sorted + (int64_t)row * p;
-                for (int j = 0; j < p; j++) grad_b[j] += qy * zi[j];
+                for (int j = 0; j < p; j++) {
+                    grad_b[j] += qy * zi[j];
+                    cd[j] += dw_obs * zi[j];
+                    double dw_zi = dw_obs * zi[j];
+                    for (int c = j; c < p; c++) H_marg[j * p + c] += dw_zi * zi[c];
+                }
+                if (ctx->mode == 2 && tau2 > 1e-6) {
+                    double ddh = dw_obs * (1.0 - ae * m0) * inv_d;
+                    dh_sum += ddh;
+                    for (int j = 0; j < p; j++) dh_z[j] += ddh * zi[j];
+                }
             }
 
-            W_d[d] = wd_exp;
+            W_d[d] = wd_obs;
             if (tau2 > 1e-6) {
-                double denom_d = (ctx->mode == 1) ? (wd_exp + zeta * eu) : (wd_exp + 1.0 / tau2);
+                double denom_d = (ctx->mode == 1) ? (wd_obs + zeta * eu) : (wd_obs + 1.0 / tau2);
                 double schur = (denom_d > 1e-12) ? (1.0 / denom_d) : 0.0;
                 for (int j = 0; j < p; j++) {
                     for (int k = j; k < p; k++) H_marg[j * p + k] -= schur * cd[j] * cd[k];
+                }
+                if (ctx->mode == 2 && schur > 0.0) {
+                    for (int j = 0; j < p; j++) {
+                        double du_dbj = -cd[j] * schur;
+                        grad_b[j] += -0.5 * (dh_z[j] + dh_sum * du_dbj) * schur;
+                    }
                 }
             }
         }
@@ -1588,6 +1769,7 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
         }
 
         double mstep = 0.0;
+        double prev_tau2 = tau2;
         if (sm_factor_spd_with_ridge(H_marg, p, 1e-8, L_mat) == 0) {
             sm_chol_solve_f64(L_mat, p, grad_b, step_b);
             sm_chol_inv_f64(L_mat, p, InvH, wcol);
@@ -1596,18 +1778,26 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
             for (int j = 0; j < p; j++) beta[j] = sm_clamp(beta[j] + damp * step_b[j], -20.0, 15.0);
 
             /* Outer profile update for cell-level NB dispersion phi = 1/alpha via `<64` count histogram LUT */
-            if (outer == 1 || outer == 3 || outer == 5) {
+            if (outer == 0 || outer == 2 || outer == 5 || outer == 9) {
                 double phi_new = sm_update_nb_phi_lut64(1.0 / alpha, hist64, rows_nz, vals_nz, nnz_g, mu_tilde, N);
                 alpha = 1.0 / phi_new;
             }
 
-            /* Exact REML Laplace / h-likelihood stationary root update for tau^2 (LHS is tau^4 * denom_mk = sum_u2!) */
+            /* Exact REML Laplace / NB-Gamma h-likelihood stationary root update for tau^2 */
             if (tau2 > 1e-6) {
-                double sum_u2 = 0.0;
+                double sum_num = 0.0;
                 double denom_mk = 0.0;
                 for (int d = 0; d < D; d++) {
+                    if (ctx->donor_cuts[d + 1] <= ctx->donor_cuts[d]) continue;
                     double eu_d = exp(sm_clamp(u_d[d], -8.0, 8.0));
-                    double prior_scale_d = (ctx->mode == 1) ? ((exp(tau2) - 1.0) / eu_d) : tau2;
+                    double prior_scale_d;
+                    if (ctx->mode == 1) {
+                        sum_num += 2.0 * (eu_d - 1.0 - u_d[d]);
+                        prior_scale_d = tau2 / eu_d;
+                    } else {
+                        sum_num += u_d[d] * u_d[d];
+                        prior_scale_d = tau2;
+                    }
                     double inv_den = 1.0 / (1.0 + prior_scale_d * W_d[d]);
                     const double *cd = c_dp + d * p;
                     double btil_inv_btil = 0.0;
@@ -1615,18 +1805,17 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
                         double bi = inv_den * cd[i];
                         for (int j = 0; j < p; j++) btil_inv_btil += bi * InvH[i * p + j] * (inv_den * cd[j]);
                     }
-                    sum_u2 += u_d[d] * u_d[d];
                     denom_mk += W_d[d] * inv_den - btil_inv_btil;
                 }
-                if (denom_mk > 1e-8 && sum_u2 > 0.0) {
-                    double tau2_root = sqrt(sum_u2 / denom_mk);
-                    tau2 = (tau2_root < 1e-4 && outer >= 1) ? 0.0 : sm_clamp(0.75 * tau2_root + 0.25 * tau2, 0.0, 16.0);
+                if (denom_mk > 1e-8 && sum_num > 0.0) {
+                    double tau2_root = sqrt(sum_num / denom_mk);
+                    tau2 = (tau2_root < 1e-4 && outer >= 2) ? 0.0 : sm_clamp(0.80 * tau2_root + 0.20 * tau2, 0.0, 16.0);
                 } else {
                     tau2 = 0.0;
                 }
             }
         }
-        if (outer >= 3 && mstep < 1e-5) break;
+        if (outer >= 4 && mstep < 1e-6 && fabs(tau2 - prev_tau2) < 1e-5) break;
     }
 
     sm_factor_spd_with_ridge(H_marg, p, 1e-8, L_mat);
@@ -1643,10 +1832,11 @@ static void nb_glmm_slab_worker(void *vctx, int64_t g, int tid) {
     free(nz_cuts);
     free(mu0);
     free(mu_tilde);
-    free(r_d);
+    free(W_c);
     free(W_d);
     free(u_d);
     free(c_dp);
+    free(c_cp);
 }
 
 /* =========================================================================================
@@ -1894,7 +2084,7 @@ static void ptde_quad_worker(void *vctx, int64_t g, int tid) {
     double rg = ctx->r_null[g];
     double ag = ctx->alpha_null[g];
 
-    if (!(rg > 1e-12) || k <= 0 || k > 32) {
+    if (!(rg > 1e-12) || k <= 0 || k > 64) {
         ctx->stat_obs_out[g] = 0.0;
         ctx->gamma_shape_out[g] = 1.0;
         ctx->gamma_scale_out[g] = 1.0;
@@ -1905,9 +2095,9 @@ static void ptde_quad_worker(void *vctx, int64_t g, int tid) {
     double *t_null = (double *)malloc((size_t)B * sizeof(double));
     if (!t_null) return;
 
-    double Sig[32 * 32];
-    double L[32 * 32];
-    double sol[32];
+    double Sig[64 * 64];
+    double L[64 * 64];
+    double sol[64];
     double rg2_a = ag * rg * rg;
     const double *ug_base = ctx->U_all + g * ((int64_t)(B + 1) * k);
 
@@ -1999,6 +2189,10 @@ static PyObject *py_poisson_glm_warmstart_batch(PyObject *self, PyObject *args) 
 
     int64_t N = (int64_t)bZ.shape[0];
     int p = (int)bZ.shape[1];
+    if (p < 1 || p > 64) {
+        PyErr_SetString(PyExc_ValueError, "Design matrix dimension p must be in [1, 64]");
+        goto fail;
+    }
     int kv = p * (p + 1) / 2;
     int64_t G = (int64_t)bS.shape[0];
 
@@ -2053,6 +2247,10 @@ static PyObject *py_mast_part1_bayesglm_batch(PyObject *self, PyObject *args) {
 
     int64_t N = (int64_t)bZ.shape[0];
     int p = (int)bZ.shape[1];
+    if (p < 1 || p > 64) {
+        PyErr_SetString(PyExc_ValueError, "Design matrix dimension p must be in [1, 64]");
+        goto fail;
+    }
     int kv = p * (p + 1) / 2;
     int64_t G = (int64_t)bS.shape[0];
 
@@ -2112,6 +2310,10 @@ static PyObject *py_mast_part2_ols_batch(PyObject *self, PyObject *args) {
     if (sm_get_c_buf(o_val, &bv, 1, 1) < 0) goto fail;
 
     int64_t G = (int64_t)bGp.shape[0];
+    if (p < 1 || p > 64 || contrast_col < 0 || contrast_col >= p) {
+        PyErr_SetString(PyExc_ValueError, "Invalid p or contrast_col in mast_part2_ols_batch");
+        goto fail;
+    }
     int kv = p * (p + 1) / 2;
     mast_part2_ols_ctx ctx = {
         .G_packed = (const double *)bGp.buf,
@@ -2160,6 +2362,10 @@ static PyObject *py_mast_part2_woodbury_reml_eval(PyObject *self, PyObject *args
     if (sm_get_c_buf(o_cdp, &bcdp, 0, 8) < 0) goto fail;
 
     int p = (int)bG.shape[0];
+    if (p < 1 || p > 64 || c_col < 0 || c_col >= p) {
+        PyErr_SetString(PyExc_ValueError, "Invalid p or contrast_col in mast_part2_woodbury_reml_eval");
+        goto fail;
+    }
     int D = (int)(bmd.len / 8);
     double reml_ll = NAN, sigma2 = NAN, inv_cc = NAN, df_satt = NAN;
     double beta[64] = {0};
@@ -2213,6 +2419,10 @@ static PyObject *py_mast_part2_woodbury_reml_batch(PyObject *self, PyObject *arg
     if (sm_get_c_buf(o_val, &bv, 1, 1) < 0) goto fail;
 
     int64_t G = (int64_t)bGp.shape[0];
+    if (p < 1 || p > 64 || contrast_col < 0 || contrast_col >= p) {
+        PyErr_SetString(PyExc_ValueError, "Invalid p or contrast_col in mast_part2_woodbury_reml_batch");
+        goto fail;
+    }
     int kv = p * (p + 1) / 2;
     mast_part2_reml_ctx ctx = {
         .G_packed = (const double *)bGp.buf,
@@ -2280,6 +2490,10 @@ static PyObject *py_mast_part1_glmer_batch(PyObject *self, PyObject *args) {
 
     int64_t N = (int64_t)bZs.shape[0];
     int64_t G = (int64_t)bS.shape[0];
+    if (p < 1 || p > 64 || contrast_col < 0 || contrast_col >= p) {
+        PyErr_SetString(PyExc_ValueError, "Invalid p or contrast_col in mast_part1_glmer_batch");
+        goto fail;
+    }
     mast_part1_glmer_ctx ctx = {
         .Z_sorted = (const double *)bZs.buf,
         .donor_cuts = (const int32_t *)bdc.buf,
@@ -2342,6 +2556,10 @@ static PyObject *py_nb_glmm_slab(PyObject *self, PyObject *args) {
 
     int64_t N = (int64_t)bZs.shape[0];
     int64_t G_s = (int64_t)(bip.len / 8) - 1;
+    if (p < 1 || p > 64 || contrast_col < 0 || contrast_col >= p) {
+        PyErr_SetString(PyExc_ValueError, "Invalid p or contrast_col in nb_glmm_slab");
+        goto fail;
+    }
     nb_glmm_slab_ctx ctx = {
         .Z_sorted = (const double *)bZs.buf,
         .s_sorted = (const double *)bss.buf,
@@ -2412,6 +2630,10 @@ static PyObject *py_tradeseq_nb_gam_slab(PyObject *self, PyObject *args) {
 
     int64_t N = (int64_t)bBc.shape[0];
     int p = (int)bBc.shape[1];
+    if (p < 1 || p > 64) {
+        PyErr_SetString(PyExc_ValueError, "Spline basis dimension p must be in [1, 64]");
+        goto fail;
+    }
     int64_t M_d = (int64_t)bBd.shape[0];
     int64_t G_s = (int64_t)(bip.len / 8) - 1;
 
@@ -2529,6 +2751,10 @@ static PyObject *py_pseudotime_de_quadform_gamma(PyObject *self, PyObject *args)
     if (sm_get_c_buf(o_ep, &bep, 1, 8) < 0) goto fail;
 
     int64_t G = (int64_t)bU.shape[0];
+    if (k < 1 || k > 64 || B < 1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid k or B in pseudotime_de_quadform_gamma");
+        goto fail;
+    }
     ptde_quad_ctx ctx = {
         .U_all = (const double *)bU.buf,
         .M1_all = (const double *)bM1.buf,

@@ -343,27 +343,76 @@ def mast_hurdle(
                 "c_gdp": c_gdp,
             })
 
-        # Combined Hurdle test: chi2_2 where both parts are estimable, chi2_1 where only discrete is estimable
-        stat_combined = np.where(valid_c, stat_disc + stat_cont, stat_disc)
-        pval_combined = np.where(valid_c, chdtrc(2.0, stat_combined), pval_disc)
+        # Combined Hurdle test:
+        #   - df = 2 when both discrete & continuous parts are estimable
+        #   - df = 1 when only discrete (0 < nnz <= p) OR only continuous (nnz == N) is estimable
+        #   - df = 0 (pval = 1.0) when neither part is estimable (e.g. nnz == 0)
+        coef_disc = np.where(informative_disc, coef_disc, 0.0)
+        both_valid = informative_disc & valid_c
+        only_disc = informative_disc & (~valid_c)
+        only_cont = (~informative_disc) & valid_c
+
+        df_hurdle = np.zeros(G, dtype=np.int32)
+        df_hurdle[both_valid] = 2
+        df_hurdle[only_disc | only_cont] = 1
+
+        stat_combined = np.zeros(G, dtype=np.float64)
+        stat_combined[both_valid] = stat_disc[both_valid] + stat_cont[both_valid]
+        stat_combined[only_disc] = stat_disc[only_disc]
+        stat_combined[only_cont] = stat_cont[only_cont]
+
+        pval_combined = np.ones(G, dtype=np.float64)
+        if np.any(both_valid):
+            pval_combined[both_valid] = chdtrc(2.0, stat_combined[both_valid])
+        if np.any(only_disc):
+            pval_combined[only_disc] = pval_disc[only_disc]
+        if np.any(only_cont):
+            pval_combined[only_cont] = pval_cont[only_cont]
         pval_combined = np.clip(pval_combined, 0.0, 1.0)
         padj = bh_adjust(pval_combined)
+        extra["df_hurdle"] = df_hurdle
 
-        # Hurdle expected log2FC (`MAST::getLogFC` evaluated at mean of non-contrast covariates)
+        # Exact Two-Part Hurdle expected log2FC (`log2(E[C | stim] / E[C | ctrl])` at mean of non-contrast covariates):
+        # Since `X_norm = ln(1 + C)` (natural log), under `P(C > 0 | z) = pi(z)` and `ln(1 + C) | C > 0 ~ N(mu(z), v_g)`:
+        # `E[C | z] = pi(z) * expm1(mu(z) + 0.5 * v_g)`.
         z_ref = Z.mean(axis=0)
         z_ref[0] = 1.0
         z_ref[c_col] = 0.0
         z_alt = z_ref.copy()
         z_alt[c_col] = 1.0
 
-        eta_d0 = gamma_full @ z_ref
-        eta_d1 = gamma_full @ z_alt
-        pi_0 = 1.0 / (1.0 + np.exp(-np.clip(eta_d0, -30.0, 30.0)))
-        pi_1 = 1.0 / (1.0 + np.exp(-np.clip(eta_d1, -30.0, 30.0)))
+        eta_d0 = np.clip(gamma_full @ z_ref, -30.0, 30.0)
+        eta_d1 = np.clip(gamma_full @ z_alt, -30.0, 30.0)
+        pi_0 = 1.0 / (1.0 + np.exp(-eta_d0))
+        pi_1 = 1.0 / (1.0 + np.exp(-eta_d1))
 
-        mu_0 = np.where(valid_c, np.maximum(beta_full @ z_ref, 0.0), 1.0)
-        mu_1 = np.where(valid_c, np.maximum(beta_full @ z_alt, 0.0), 1.0)
-        log2fc = np.where(valid_c, (pi_1 * mu_1 - pi_0 * mu_0) / np.log(2.0), (pi_1 - pi_0) / np.log(2.0))
+        if random_effect is None:
+            var_pos = np.where(valid_c & np.isfinite(sigma2_mle), np.maximum(sigma2_mle, 0.0), 0.0)
+        else:
+            var_pos = np.where(
+                valid_c & np.isfinite(sigma2_reml),
+                np.maximum(sigma2_reml * (1.0 + np.maximum(rho_reml, 0.0)), 0.0),
+                0.0,
+            )
+
+        mu_0 = beta_full @ z_ref
+        mu_1 = beta_full @ z_alt
+        c_pos_0 = np.expm1(np.clip(mu_0 + 0.5 * var_pos, 1e-6, 30.0))
+        c_pos_1 = np.expm1(np.clip(mu_1 + 0.5 * var_pos, 1e-6, 30.0))
+
+        log2fc = np.zeros(G, dtype=np.float64)
+        log2_pi_ratio = (np.log(np.maximum(pi_1, 1e-300)) - np.log(np.maximum(pi_0, 1e-300))) / np.log(2.0)
+        if np.any(valid_c):
+            # When ~informative_disc (e.g. nnz == N), pi_1 == pi_0 so log2_pi_ratio == 0 cleanly
+            pi_term = np.where(informative_disc, log2_pi_ratio, 0.0)
+            pos_term = np.log2(np.maximum(c_pos_1, 1e-300) / np.maximum(c_pos_0, 1e-300))
+            log2fc[valid_c] = (pi_term + pos_term)[valid_c]
+        if np.any(only_disc):
+            log2fc[only_disc] = log2_pi_ratio[only_disc]
+
+        extra["hurdle_expected_diff_log2"] = np.where(
+            valid_c, (pi_1 * np.maximum(mu_1, 0.0) - pi_0 * np.maximum(mu_0, 0.0)) / np.log(2.0), 0.0
+        )
 
         table = pd.DataFrame({
             "gene": pm.var_names,
