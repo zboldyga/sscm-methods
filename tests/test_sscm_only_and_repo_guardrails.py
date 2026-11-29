@@ -59,8 +59,15 @@ def test_accepts_sscm_matrix_store_lazy_view_and_sscm_anndata() -> None:
     assert pm_mat.n_obs == 64 and pm_mat.n_vars == 32
     assert pm_store.nnz == pm_mat.nnz
     assert pm_lazy.n_obs == 48 and pm_lazy.n_vars == 24
+    assert pm_lazy.X_raw.is_identity
+    np.testing.assert_allclose(pm_lazy.lib_sizes, np.asarray(X_sscm[8:56, 4:28].sum(axis=1)).ravel())
     assert pm_adata.nnz == pm_mat.nnz
     np.testing.assert_allclose(pm_mat.lib_sizes, pm_adata.lib_sizes)
+
+    pm_t_lazy = sm.prepare_matrix(np.log1p(X_sscm.astype(np.float64)).T)
+    assert pm_t_lazy.n_obs == 32 and pm_t_lazy.n_vars == 64
+    assert pm_t_lazy.X_raw.is_identity
+    np.testing.assert_allclose(pm_t_lazy.lib_sizes, np.asarray(X_sscm.T.sum(axis=1)).ravel())
 
 
 def test_private_repository_guardrails() -> None:

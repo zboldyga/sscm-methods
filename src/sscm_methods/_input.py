@@ -72,7 +72,24 @@ def prepare_matrix(
     if isinstance(raw_obj, sscm.Store):
         X_raw = sscm.SSCMMatrix(raw_obj, dtype=np.int32)
     elif isinstance(raw_obj, sscm.SSCMMatrix):
-        X_raw = raw_obj
+        if not raw_obj.is_identity:
+            base = raw_obj._base_matrix()
+            X_raw = sscm.SSCMMatrix(base._store, dtype=np.int32)
+            if getattr(base, "_multi", None) is not None:
+                m = base._multi
+                base_ridx = np.empty(base._base_rows, dtype=np.int64)
+                for p_idx in range(m.n_pipes):
+                    out_r = m.formula_out_rows[p_idx]
+                    base_ridx[out_r] = m.formula_store_rows[p_idx]
+                X_raw = X_raw[base_ridx]
+            elif base._row_idx is not None:
+                X_raw = X_raw[base._row_idx]
+            if base._col_idx is not None:
+                X_raw = X_raw[:, base._col_idx]
+            if raw_obj._T:
+                X_raw = X_raw.T
+        else:
+            X_raw = raw_obj
     elif hasattr(raw_obj, "_store") and hasattr(raw_obj, "pipeline"):
         # Lazy transformed SSCM expression: recover underlying count matrix view
         st = raw_obj._store
