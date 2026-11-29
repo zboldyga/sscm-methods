@@ -33,6 +33,60 @@ def _get_c_mod():
     return load_or_build_c_module("_c_perturb_nhood", "c_perturb_nhood.c")
 
 
+def _unwrap_sscm_to_raw(X: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
+    """Recover zero-copy raw `int32` count `SSCMMatrix` view from any lazy/multi/transposed `SSCMMatrix`."""
+    if X.is_raw and X.dtype == np.dtype(np.int32):
+        return X
+    raw_pipe = sscm.SSCMMatrix(X._store, dtype=np.int32)._pipe
+    if X._multi is not None:
+        m = X._multi
+        r_idx = np.empty(len(m.pipe_of_row), dtype=np.int64)
+        for st_r, out_r in zip(m.formula_store_rows, m.formula_out_rows, strict=False):
+            r_idx[out_r] = st_r
+        r_idx.setflags(write=False)
+    else:
+        r_idx = X._row_idx
+    return sscm.SSCMMatrix._from_parts(
+        X._store,
+        raw_pipe,
+        row_idx=r_idx,
+        col_idx=X._col_idx,
+        transposed=X._T,
+    )
+
+
+def _prepare_count_matrix(data: Any, *, layer: str | None = None) -> PreparedMatrix:
+    """Wrap `prepare_matrix` while unwrapping lazy `SSCMMatrix` views and re-orienting transposed views."""
+    if isinstance(data, sscm.SSCMMatrix) and (not data.is_raw or data.dtype != np.dtype(np.int32)):
+        data = _unwrap_sscm_to_raw(data)
+    pm = prepare_matrix(data, layer=layer)
+    need_rebuild = False
+    X_raw = pm.X_raw
+    if not X_raw.is_raw or X_raw.dtype != np.dtype(np.int32):
+        X_raw = _unwrap_sscm_to_raw(X_raw)
+        need_rebuild = True
+    if X_raw._T:
+        try:
+            X_raw = sscm.SSCMMatrix(X_raw.tocsr(), dtype=np.int32)
+            need_rebuild = True
+        except sscm.MemoryLimitError:
+            pass
+    if need_rebuild:
+        pm2 = prepare_matrix(X_raw, target_sum=pm.target_sum)
+        pm2.obs = pm.obs
+        pm2.obs_names = pm.obs_names
+        pm2.var_names = pm.var_names
+        return pm2
+    return pm
+
+
+def _sort_levels(vals: Sequence[Any] | np.ndarray) -> list[Any]:
+    try:
+        return sorted(vals)
+    except TypeError:
+        return sorted(vals, key=lambda x: str(x))
+
+
 def _extract_obs_vector(val: Any, pm: PreparedMatrix, name: str) -> np.ndarray:
     if isinstance(val, str):
         if pm.obs is None or val not in pm.obs.columns:
@@ -206,7 +260,7 @@ def _build_sample_design(
         raise ValueError(f"condition must have at least 2 distinct values, got {uniq_cond!r}")
 
     if len(uniq_cond) == 2:
-        levels = sorted(uniq_cond, key=lambda x: str(x))
+        levels = _sort_levels(uniq_cond)
         cond_num_cell = (condition_arr == levels[1]).astype(np.float64)
     else:
         levels = list(uniq_cond)
@@ -309,7 +363,7 @@ def milode(
     prev_nt = sscm.get_num_threads()
     sscm.set_num_threads(max(1, int(n_threads)))
     try:
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_count_matrix(data, layer=layer)
         N, G = pm.n_obs, pm.n_vars
 
         sample_raw = _extract_obs_vector(sample_ids, pm, "sample_ids")
@@ -341,7 +395,10 @@ def milode(
         else:
             if latent is None:
                 n_pcs = min(30, max(1, N - 1), max(1, G))
-                lat_arr = sscm.linalg.pca(pm.X_norm, n_components=n_pcs, random_state=seed).X_pca
+                pca_solver = "randomized" if pm.X_norm._T else "auto"
+                lat_arr = sscm.linalg.pca(
+                    pm.X_norm, n_components=n_pcs, svd_solver=pca_solver, random_state=seed
+                ).X_pca
             else:
                 lat_arr = np.asarray(latent, dtype=np.float64)
                 if lat_arr.ndim != 2 or lat_arr.shape[0] != N:
@@ -450,14 +507,14 @@ def milode(
         })
 
         # Gene-level summary across neighborhoods (minimum spatial padj & peak neighborhood LFC)
-        with np.errstate(all="ignore"):
-            min_padj_gene = np.nanmin(padj_across_nhoods, axis=0)
-            min_pval_gene = np.nanmin(pval_2d, axis=0)
-        best_m_gene = np.zeros(G, dtype=np.int64)
-        has_valid_g = np.isfinite(min_pval_gene)
-        if np.any(has_valid_g):
-            pval_safe = np.where(np.isfinite(pval_2d), pval_2d, 2.0)
-            best_m_gene = np.argmin(pval_safe, axis=0)
+        fin_p = np.isfinite(pval_2d)
+        has_valid_g = np.any(fin_p, axis=0)
+        pval_safe = np.where(fin_p, pval_2d, 2.0)
+        min_pval_gene = np.where(has_valid_g, np.min(pval_safe, axis=0), np.nan)
+        fin_q = np.isfinite(padj_across_nhoods)
+        has_valid_q = np.any(fin_q, axis=0)
+        min_padj_gene = np.where(has_valid_q, np.min(np.where(fin_q, padj_across_nhoods, 2.0), axis=0), np.nan)
+        best_m_gene = np.where(has_valid_g, np.argmin(pval_safe, axis=0), 0)
         gene_summary = pd.DataFrame({
             "gene": pm.var_names,
             "best_nhood": best_m_gene,
@@ -522,11 +579,11 @@ def kompot_de(
     prev_nt = sscm.get_num_threads()
     sscm.set_num_threads(max(1, int(n_threads)))
     try:
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_count_matrix(data, layer=layer)
         N, G = pm.n_obs, pm.n_vars
 
         cond_raw = _extract_obs_vector(condition, pm, "condition")
-        uniq_cond = sorted(pd.unique(pd.Series(cond_raw)), key=lambda x: str(x))
+        uniq_cond = _sort_levels(pd.unique(pd.Series(cond_raw)))
         if len(uniq_cond) != 2:
             raise ValueError(f"kompot_de expects exactly 2 conditions, got {uniq_cond!r}")
         cond_A_val, cond_B_val = uniq_cond[0], uniq_cond[1]
@@ -539,8 +596,9 @@ def kompot_de(
         # 1. Latent embedding (sscm.linalg.pca if latent is None)
         if latent is None:
             n_pcs = min(20, max(1, N - 1), max(1, G))
+            pca_solver = "randomized" if pm.X_norm._T else "auto"
             Z_lat = np.asarray(
-                sscm.linalg.pca(pm.X_norm, n_components=n_pcs, random_state=seed).X_pca,
+                sscm.linalg.pca(pm.X_norm, n_components=n_pcs, svd_solver=pca_solver, random_state=seed).X_pca,
                 dtype=np.float64,
             )
         else:
@@ -640,10 +698,13 @@ def kompot_de(
         sum_nu = max(float(np.sum(nu)), 1e-12)
         sum_nu2 = max(float(np.sum(nu * nu)), 1e-18)
         c_satt = sum_nu2 / sum_nu
-        df_satt = (sum_nu * sum_nu) / sum_nu2
+        df_satt = float(np.clip((sum_nu * sum_nu) / sum_nu2, 1.0, float(L)))
+        valid_gene = (mean_A + mean_B) > 0.0
+        dfn_per_gene: np.ndarray | None = None
+        dfd_per_gene: np.ndarray | None = None
 
         if sample_ids is None:
-            mahal = np.sum(Delta_tilde * Delta_tilde, axis=0) / tau2
+            mahal = np.maximum(np.sum(Delta_tilde * Delta_tilde, axis=0) / tau2, 0.0)
             pvals = scipy.stats.chi2.sf(mahal / c_satt, df=df_satt)
         else:
             # Multi-sample empirical replicate covariance V_g = U_g U_g^T solved via C11 Woodbury!
@@ -651,50 +712,139 @@ def kompot_de(
             uniq_s = pd.unique(pd.Series(samp_raw))
             s_A_list: list[np.ndarray] = []
             s_B_list: list[np.ndarray] = []
+            C_cell_A = np.zeros((L, L), dtype=np.float64)
+            C_cell_B = np.zeros((L, L), dtype=np.float64)
+            rss_within = np.zeros(G, dtype=np.float64)
+            df_within = 0.0
+            ones_LL = np.ones((L, L), dtype=np.float64)
 
             for sv in uniq_s:
-                r_s_A = np.flatnonzero((samp_raw == sv) & (cond_raw == cond_A_val)).astype(np.int64)
-                if len(r_s_A) >= 2:
-                    K_s = np.ascontiguousarray(_matern52_kernel(Z_lat[r_s_A], X_L, base_ls), dtype=np.float64)
-                    P_s = np.asarray(pm.X_norm[r_s_A].T @ K_s, dtype=np.float64) - np.outer(m0, K_s.sum(axis=0))
-                    Gs = K_s.T @ K_s
-                    lam_s = max(float(sigma_n) ** 2, 1e-4) * max(1.0, 0.25 * float(len(r_s_A)) / float(L))
-                    iso_s = max(0.005 * float(np.trace(Gs)) / float(L), 1e-4)
-                    M_s = lam_s * K_LL + Gs + iso_s * np.eye(L, dtype=np.float64)
-                    Z_s = scipy.linalg.solve(M_s, P_s.T, assume_a="pos", check_finite=False)
-                    s_A_list.append(K_LL @ Z_s)  # [L, G]
-
-                r_s_B = np.flatnonzero((samp_raw == sv) & (cond_raw == cond_B_val)).astype(np.int64)
-                if len(r_s_B) >= 2:
-                    K_s = np.ascontiguousarray(_matern52_kernel(Z_lat[r_s_B], X_L, base_ls), dtype=np.float64)
-                    P_s = np.asarray(pm.X_norm[r_s_B].T @ K_s, dtype=np.float64) - np.outer(m0, K_s.sum(axis=0))
-                    Gs = K_s.T @ K_s
-                    lam_s = max(float(sigma_n) ** 2, 1e-4) * max(1.0, 0.25 * float(len(r_s_B)) / float(L))
-                    iso_s = max(0.005 * float(np.trace(Gs)) / float(L), 1e-4)
-                    M_s = lam_s * K_LL + Gs + iso_s * np.eye(L, dtype=np.float64)
-                    Z_s = scipy.linalg.solve(M_s, P_s.T, assume_a="pos", check_finite=False)
-                    s_B_list.append(K_LL @ Z_s)  # [L, G]
+                for r_s, s_list, C_acc in (
+                    (np.flatnonzero((samp_raw == sv) & (cond_raw == cond_A_val)).astype(np.int64), s_A_list, C_cell_A),
+                    (np.flatnonzero((samp_raw == sv) & (cond_raw == cond_B_val)).astype(np.int64), s_B_list, C_cell_B),
+                ):
+                    ns = len(r_s)
+                    if ns >= 2:
+                        ms_s, vs_s = pm.X_norm[r_s].mean_var(axis=0, correction=0)
+                        ms_s = np.asarray(ms_s, dtype=np.float64).ravel()
+                        vs_s = np.asarray(vs_s, dtype=np.float64).ravel()
+                        K_s = np.ascontiguousarray(_matern52_kernel(Z_lat[r_s], X_L, base_ls), dtype=np.float64)
+                        ks_sum = K_s.sum(axis=0)
+                        P_sc = np.asarray(pm.X_norm[r_s].T @ K_s, dtype=np.float64) - np.outer(ms_s, ks_sum)
+                        Gs = K_s.T @ K_s
+                        lam_s = max(float(sigma_n) ** 2, 1e-4) * max(0.2, 0.25 * float(ns) / float(L))
+                        iso_s = max(0.005 * float(np.trace(Gs)) / float(L), 1e-4)
+                        M_s = lam_s * K_LL + Gs + iso_s * np.eye(L, dtype=np.float64)
+                        cho_s = scipy.linalg.cho_factor(M_s, lower=False, check_finite=False)
+                        Z_sc = scipy.linalg.cho_solve(cho_s, P_sc.T, check_finite=False)
+                        # Sample curve centered at ms_s + smooth GP residual prevents Runge boundary shrinkage
+                        s_list.append((ms_s - m0)[None, :] + (K_LL @ Z_sc))
+                        Gs_c = Gs - np.outer(ks_sum, ks_sum) / float(ns)
+                        Hs_c = scipy.linalg.cho_solve(cho_s, Gs_c, check_finite=False)
+                        C_acc += (K_LL @ scipy.linalg.cho_solve(cho_s, Hs_c.T, check_finite=False) @ K_LL) + (
+                            1.0 / float(ns)
+                        ) * ones_LL
+                        rss_s = (
+                            float(ns) * vs_s
+                            - 2.0 * np.einsum("lg,gl->g", Z_sc, P_sc)
+                            + np.einsum("lg,lg->g", Z_sc, Gs_c @ Z_sc)
+                        )
+                        rss_within += np.maximum(rss_s, 0.0)
+                        df_within += max(float(ns) - float(np.trace(Hs_c)) - 1.0, 0.5)
 
             D_A, D_B = len(s_A_list), len(s_B_list)
-            if D_A >= 2 and D_B >= 2 and (D_A + D_B) <= 64:
+            if D_A >= 2 and D_B >= 2:
+                # Within-donor manifold residual variance (uncontaminated by between-donor batch shifts!)
+                tau2_w_raw = rss_within / max(df_within, 1.0)
+                pos_tw = tau2_w_raw[tau2_w_raw > 1e-6]
+                tw_prior = float(np.median(pos_tw)) * 0.1 if len(pos_tw) > 0 else 1e-4
+                tau2_w = np.maximum((df_within * tau2_w_raw + 4.0 * tw_prior) / (df_within + 4.0), 1e-8)
+
                 arr_A = np.stack(s_A_list, axis=0)  # [D_A, L, G]
                 arr_B = np.stack(s_B_list, axis=0)  # [D_B, L, G]
-                res_A = (arr_A - arr_A.mean(axis=0, keepdims=True)) / np.sqrt(float(D_A * (D_A - 1)))
-                res_B = (arr_B - arr_B.mean(axis=0, keepdims=True)) / np.sqrt(float(D_B * (D_B - 1)))
+                mean_f_A = arr_A.mean(axis=0)       # [L, G]
+                mean_f_B = arr_B.mean(axis=0)       # [L, G]
+                mu_L_A = mean_f_A + m0[None, :]
+                mu_L_B = mean_f_B + m0[None, :]
+                Delta_L = mean_f_B - mean_f_A
+
+                C_Delta_rep = C_cell_A / float(D_A * D_A) + C_cell_B / float(D_B * D_B)
+                C_Delta_rep = 0.5 * (C_Delta_rep + C_Delta_rep.T)
+                reg_rep = max(0.02 * float(np.trace(C_Delta_rep)) / float(L), 1e-8)
+                Sigma_rep = C_Delta_rep + reg_rep * np.eye(L, dtype=np.float64)
+                R_rep = scipy.linalg.cholesky(Sigma_rep, lower=False, check_finite=False)
+                Delta_tilde = scipy.linalg.solve_triangular(
+                    R_rep, Delta_L, trans="T", lower=False, check_finite=False
+                )
+
+                W_null_rep = scipy.linalg.solve_triangular(
+                    R_rep, C_Delta_rep, trans="T", lower=False, check_finite=False
+                )
+                W_null_rep = scipy.linalg.solve_triangular(
+                    R_rep, W_null_rep.T, trans="T", lower=False, check_finite=False
+                )
+                W_null_rep = 0.5 * (W_null_rep + W_null_rep.T)
+                nu_rep = np.maximum(scipy.linalg.eigvalsh(W_null_rep), 0.0)
+                sum_nu_rep = max(float(np.sum(nu_rep)), 1e-12)
+                sum_nu2_rep = max(float(np.sum(nu_rep * nu_rep)), 1e-18)
+                c_cell = sum_nu2_rep / sum_nu_rep
+                df_cell = float(np.clip((sum_nu_rep * sum_nu_rep) / sum_nu2_rep, 1.0, float(L)))
+
+                res_A = (arr_A - mean_f_A[None, :, :]) / np.sqrt(float(D_A * (D_A - 1)))
+                res_B = (arr_B - mean_f_B[None, :, :]) / np.sqrt(float(D_B * (D_B - 1)))
                 U_all = np.concatenate([res_A, res_B], axis=0)  # [D_rep, L, G]
                 D_rep = U_all.shape[0]
+                m_df = float(max(D_A + D_B - 2, 2))
 
-                # Whiten each sample residual slice by R_L^{-T}
+                # Box (1954) unwhitened curve effective rank r_box & donor variance fraction donor_frac_u
+                U_unw = U_all.transpose(2, 0, 1)  # [G, D_rep, L]
+                tr_u = np.maximum(np.einsum("gdl,gdl->g", U_unw, U_unw), 1e-16)
+                if D_rep <= L:
+                    gr_u = np.einsum("gdl,gel->gde", U_unw, U_unw)
+                    frob2_u = np.maximum(np.einsum("gde,gde->g", gr_u, gr_u), 1e-32)
+                else:
+                    gr_u = np.einsum("gdl,gdk->glk", U_unw, U_unw)
+                    frob2_u = np.maximum(np.einsum("glk,glk->g", gr_u, gr_u), 1e-32)
+                r_box = np.clip((tr_u * tr_u) / frob2_u, 1.0, min(m_df, float(L)))
+
+                tr_cell_u = np.maximum(tau2_w * max(float(np.trace(C_Delta_rep)), 1e-12), 1e-16)
+                ratio_u = tr_u / tr_cell_u
+                d0_eb = 4.0
+                med_u = max(float(np.median(ratio_u[valid_gene])) if np.any(valid_gene) else 1.0, 1.0)
+                ratio_u_eb = np.maximum((m_df * ratio_u + d0_eb * med_u) / (m_df + d0_eb), 0.5 * med_u)
+                donor_frac_u = np.clip((ratio_u_eb - 1.0) / np.maximum(ratio_u_eb, 1.0), 0.0, 1.0)
+
+                # Whiten each sample residual slice by R_rep^{-T}
                 U_flat = U_all.transpose(1, 0, 2).reshape(L, D_rep * G)
                 Ut_flat = scipy.linalg.solve_triangular(
-                    R_L, U_flat, trans="T", lower=False, check_finite=False
+                    R_rep, U_flat, trans="T", lower=False, check_finite=False
                 )  # [L, D_rep * G]
-                # Layout [G, D_rep, L] contiguous for C11 Woodbury worker
                 Ut_gdl = np.ascontiguousarray(
                     Ut_flat.reshape(L, D_rep, G).transpose(2, 1, 0), dtype=np.float64
+                )  # [G, D_rep, L]
+
+                tr_rep = np.maximum(np.einsum("gdl,gdl->g", Ut_gdl, Ut_gdl), 1e-16)
+                if D_rep <= L:
+                    gram_rep = np.einsum("gdl,gel->gde", Ut_gdl, Ut_gdl)
+                    frob2_rep = np.maximum(np.einsum("gde,gde->g", gram_rep, gram_rep), 1e-32)
+                else:
+                    gram_rep = np.einsum("gdl,gdk->glk", Ut_gdl, Ut_gdl)
+                    frob2_rep = np.maximum(np.einsum("glk,glk->g", gram_rep, gram_rep), 1e-32)
+                r_samp = np.clip((tr_rep * tr_rep) / frob2_rep, 1.0, min(m_df, float(L)))
+
+                tr_cell = np.maximum(tau2_w * sum_nu_rep, 1e-16)
+                raw_ratio = tr_rep / tr_cell
+                med_ratio = max(float(np.median(raw_ratio[valid_gene])) if np.any(valid_gene) else 1.0, 1.0)
+                ratio_eb = np.maximum((m_df * raw_ratio + d0_eb * med_ratio) / (m_df + d0_eb), 0.5 * med_ratio)
+
+                tr_rep_mod = np.maximum(tr_rep, ratio_eb * tr_cell)
+                excess_tr = np.maximum(tr_rep_mod - tr_cell, 0.0)
+                w_ut = 0.5 * donor_frac_u
+                t2_woodbury = np.ascontiguousarray(
+                    np.maximum(tau2_w + (1.0 - w_ut) * (excess_tr / r_samp), 1e-10), dtype=np.float64
                 )
+                Ut_scaled = np.ascontiguousarray(Ut_gdl * np.sqrt(w_ut)[:, None, None], dtype=np.float64)
                 Dt_gl = np.ascontiguousarray(Delta_tilde.T, dtype=np.float64)  # [G, L]
-                tau2_c = np.ascontiguousarray(tau2, dtype=np.float64)
                 mahal = np.zeros(G, dtype=np.float64)
 
                 C = _get_c_mod()
@@ -703,15 +853,28 @@ def kompot_de(
                     L,
                     D_rep,
                     Dt_gl.ctypes.data,
-                    Ut_gdl.ctypes.data,
-                    tau2_c.ctypes.data,
+                    Ut_scaled.ctypes.data,
+                    t2_woodbury.ctypes.data,
                     mahal.ctypes.data,
                     int(n_threads),
                 )
-                df_rep = max(float(D_A + D_B - 2), 2.0)
-                pvals = scipy.stats.f.sf(mahal / max(sum_nu, 1.0), dfn=df_satt, dfd=df_rep * df_satt)
+                np.maximum(mahal, 0.0, out=mahal)
+
+                dfn_eff = np.clip((1.0 - donor_frac_u) * df_cell + donor_frac_u * r_box, 1.0, float(L))
+                scale_eff = (1.0 - donor_frac_u) * c_cell + donor_frac_u * (r_samp / np.maximum(r_box, 1.0))
+                dfd_eff = np.where(
+                    donor_frac_u > 0.05,
+                    (m_df + d0_eb) * r_box / np.maximum(donor_frac_u, 0.05),
+                    1e6,
+                )
+                pvals = scipy.stats.f.sf(mahal / np.maximum(dfn_eff * scale_eff, 1e-12), dfn=dfn_eff, dfd=dfd_eff)
+
+                df_satt = float(np.clip(np.median(dfn_eff[valid_gene]) if np.any(valid_gene) else df_cell, 1.0, float(L)))
+                c_satt = float(np.median(scale_eff[valid_gene]) if np.any(valid_gene) else c_cell)
+                dfn_per_gene = dfn_eff
+                dfd_per_gene = dfd_eff
             else:
-                mahal = np.sum(Delta_tilde * Delta_tilde, axis=0) / tau2
+                mahal = np.maximum(np.sum(Delta_tilde * Delta_tilde, axis=0) / tau2, 0.0)
                 pvals = scipy.stats.chi2.sf(mahal / c_satt, df=df_satt)
 
         # Density-weighted mean landmark LFC & signed peak landmark LFC (in log2 units)
@@ -726,7 +889,7 @@ def kompot_de(
         # keep `log2fc` as mean_lfc when |mean_lfc| >= 0.25*|peak_lfc|, else peak_lfc, and store both columns!
         log2fc_col = np.where(np.abs(mean_lfc) >= 0.25 * np.abs(peak_lfc), mean_lfc, peak_lfc)
 
-        valid_gene = (mean_A + mean_B) > 0.0
+        mahal = np.where(valid_gene, np.maximum(mahal, 0.0), 0.0)
         pvals = np.where(valid_gene, np.clip(pvals, 1e-300, 1.0), np.nan)
         padj = bh_adjust(pvals)
 
@@ -740,21 +903,27 @@ def kompot_de(
             "pval": pvals,
             "padj": padj,
         })
+        extra_dict: dict[str, Any] = {
+            "n_landmarks": L,
+            "landmark_indices": lm_idx,
+            "lengthscale": base_ls,
+            "df_satterthwaite": df_satt,
+            "scale_satterthwaite": c_satt,
+            "landmark_lfc": Delta_L * inv_ln2,
+            "mu_landmark_A": mu_L_A,
+            "mu_landmark_B": mu_L_B,
+            "condition_levels": [cond_A_val, cond_B_val],
+        }
+        if dfn_per_gene is not None:
+            extra_dict["df_satterthwaite_per_gene"] = dfn_per_gene
+        if dfd_per_gene is not None:
+            extra_dict["dfd_replicate"] = dfd_per_gene
+
         return DEResult(
             method="kompot_de",
             table=df,
             runtime_s=time.perf_counter() - t0,
-            extra={
-                "n_landmarks": L,
-                "landmark_indices": lm_idx,
-                "lengthscale": base_ls,
-                "df_satterthwaite": df_satt,
-                "scale_satterthwaite": c_satt,
-                "landmark_lfc": Delta_L * inv_ln2,
-                "mu_landmark_A": mu_L_A,
-                "mu_landmark_B": mu_L_B,
-                "condition_levels": [cond_A_val, cond_B_val],
-            },
+            extra=extra_dict,
         )
     finally:
         sscm.set_num_threads(prev_nt)

@@ -22,6 +22,60 @@ def _get_c_mod():
     return load_or_build_c_module("_c_perturb_nhood", "c_perturb_nhood.c")
 
 
+def _unwrap_sscm_to_raw(X: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
+    """Recover zero-copy raw `int32` count `SSCMMatrix` view from any lazy/multi/transposed `SSCMMatrix`."""
+    if X.is_raw and X.dtype == np.dtype(np.int32):
+        return X
+    raw_pipe = sscm.SSCMMatrix(X._store, dtype=np.int32)._pipe
+    if X._multi is not None:
+        m = X._multi
+        r_idx = np.empty(len(m.pipe_of_row), dtype=np.int64)
+        for st_r, out_r in zip(m.formula_store_rows, m.formula_out_rows, strict=False):
+            r_idx[out_r] = st_r
+        r_idx.setflags(write=False)
+    else:
+        r_idx = X._row_idx
+    return sscm.SSCMMatrix._from_parts(
+        X._store,
+        raw_pipe,
+        row_idx=r_idx,
+        col_idx=X._col_idx,
+        transposed=X._T,
+    )
+
+
+def _prepare_count_matrix(data: Any, *, layer: str | None = None) -> PreparedMatrix:
+    """Wrap `prepare_matrix` while unwrapping lazy `SSCMMatrix` views and re-orienting transposed views."""
+    if isinstance(data, sscm.SSCMMatrix) and (not data.is_raw or data.dtype != np.dtype(np.int32)):
+        data = _unwrap_sscm_to_raw(data)
+    pm = prepare_matrix(data, layer=layer)
+    need_rebuild = False
+    X_raw = pm.X_raw
+    if not X_raw.is_raw or X_raw.dtype != np.dtype(np.int32):
+        X_raw = _unwrap_sscm_to_raw(X_raw)
+        need_rebuild = True
+    if X_raw._T:
+        try:
+            X_raw = sscm.SSCMMatrix(X_raw.tocsr(), dtype=np.int32)
+            need_rebuild = True
+        except sscm.MemoryLimitError:
+            pass
+    if need_rebuild:
+        pm2 = prepare_matrix(X_raw, target_sum=pm.target_sum)
+        pm2.obs = pm.obs
+        pm2.obs_names = pm.obs_names
+        pm2.var_names = pm.var_names
+        return pm2
+    return pm
+
+
+def _sort_levels(vals: Any) -> list[Any]:
+    try:
+        return sorted(vals)
+    except TypeError:
+        return sorted(vals, key=lambda x: str(x))
+
+
 def _extract_obs_vec(val: Any, pm: PreparedMatrix, name: str) -> np.ndarray:
     if isinstance(val, str):
         if pm.obs is None or val not in pm.obs.columns:
@@ -183,7 +237,7 @@ def scvi_de(
     prev_nt = sscm.get_num_threads()
     sscm.set_num_threads(max(1, int(n_threads)))
     try:
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_count_matrix(data, layer=layer)
         N, G_all = pm.n_obs, pm.n_vars
         groups_arr = _extract_obs_vec(groups, pm, "groups")
 
@@ -255,7 +309,7 @@ def scvi_de(
         )
 
         # Stage 2: Counterfactual Empirical-Bayes Monte Carlo Posterior DE
-        uniq_groups = sorted(pd.unique(pd.Series(groups_arr)), key=lambda x: str(x))
+        uniq_groups = _sort_levels(pd.unique(pd.Series(groups_arr)))
         if len(uniq_groups) < 2 and (group1 is None or group2 is None):
             raise ValueError(f"scvi_de requires at least 2 distinct groups, got {uniq_groups!r}")
 

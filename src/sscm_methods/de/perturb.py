@@ -45,6 +45,53 @@ def _get_c_mod():
     return load_or_build_c_module("_c_perturb_nhood", "c_perturb_nhood.c")
 
 
+def _unwrap_sscm_to_raw(X: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
+    """Recover zero-copy raw `int32` count `SSCMMatrix` view from any lazy/multi/transposed `SSCMMatrix`."""
+    if X.is_raw and X.dtype == np.dtype(np.int32):
+        return X
+    raw_pipe = sscm.SSCMMatrix(X._store, dtype=np.int32)._pipe
+    if X._multi is not None:
+        m = X._multi
+        r_idx = np.empty(len(m.pipe_of_row), dtype=np.int64)
+        for st_r, out_r in zip(m.formula_store_rows, m.formula_out_rows, strict=False):
+            r_idx[out_r] = st_r
+        r_idx.setflags(write=False)
+    else:
+        r_idx = X._row_idx
+    return sscm.SSCMMatrix._from_parts(
+        X._store,
+        raw_pipe,
+        row_idx=r_idx,
+        col_idx=X._col_idx,
+        transposed=X._T,
+    )
+
+
+def _prepare_count_matrix(data: Any, *, layer: str | None = None) -> PreparedMatrix:
+    """Wrap `prepare_matrix` while unwrapping lazy `SSCMMatrix` views and re-orienting transposed views."""
+    if isinstance(data, sscm.SSCMMatrix) and (not data.is_raw or data.dtype != np.dtype(np.int32)):
+        data = _unwrap_sscm_to_raw(data)
+    pm = prepare_matrix(data, layer=layer)
+    need_rebuild = False
+    X_raw = pm.X_raw
+    if not X_raw.is_raw or X_raw.dtype != np.dtype(np.int32):
+        X_raw = _unwrap_sscm_to_raw(X_raw)
+        need_rebuild = True
+    if X_raw._T:
+        try:
+            X_raw = sscm.SSCMMatrix(X_raw.tocsr(), dtype=np.int32)
+            need_rebuild = True
+        except sscm.MemoryLimitError:
+            pass
+    if need_rebuild:
+        pm2 = prepare_matrix(X_raw, target_sum=pm.target_sum)
+        pm2.obs = pm.obs
+        pm2.obs_names = pm.obs_names
+        pm2.var_names = pm.var_names
+        return pm2
+    return pm
+
+
 def _is_ntc_name(val: Any) -> bool:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return True
@@ -296,10 +343,13 @@ def _fit_stage1_nb_and_basis(
     X_mat: sscm.SSCMMatrix,
     Z: np.ndarray,
     *,
+    fit_rows: np.ndarray | None = None,
     rank_r: int = 16,
     n_threads: int = 8,
 ) -> tuple[
     list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    np.ndarray,
+    np.ndarray,
     np.ndarray,
     np.ndarray,
     np.ndarray,
@@ -317,7 +367,12 @@ def _fit_stage1_nb_and_basis(
     alpha = np.zeros(G, dtype=np.float64)
     rinv = np.zeros((G, p, p), dtype=np.float64)
     rcorr = np.zeros((G, p), dtype=np.float64)
+    u_tot = np.zeros(G, dtype=np.float64)
+    a_tot = np.zeros(G, dtype=np.float64)
     valid = np.zeros(G, dtype=np.uint8)
+
+    Z_fit = np.ascontiguousarray(Z[fit_rows], dtype=np.float64) if fit_rows is not None else Z
+    N_fit = int(len(fit_rows)) if fit_rows is not None else N
 
     slabs_raw = _tile_grouped_col_slabs(X_mat, b_max=2048)
     csc_slabs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -330,31 +385,58 @@ def _fit_stage1_nb_and_basis(
         row_idx = np.ascontiguousarray(csc.indices, dtype=np.int32)
         vals = np.ascontiguousarray(csc.data, dtype=np.int32)
 
+        if fit_rows is not None:
+            csc_fit = csc[fit_rows, :].tocsc()
+            csc_fit.sort_indices()
+            cptr_f = np.ascontiguousarray(csc_fit.indptr, dtype=np.int64)
+            ridx_f = np.ascontiguousarray(csc_fit.indices, dtype=np.int32)
+            vals_f = np.ascontiguousarray(csc_fit.data, dtype=np.int32)
+        else:
+            cptr_f, ridx_f, vals_f = col_ptr, row_idx, vals
+
         gam_s = np.zeros((Gs, p), dtype=np.float64)
         alp_s = np.zeros(Gs, dtype=np.float64)
         rinv_s = np.zeros((Gs, p, p), dtype=np.float64)
         rcorr_s = np.zeros((Gs, p), dtype=np.float64)
+        utot_s = np.zeros(Gs, dtype=np.float64)
+        atot_s = np.zeros(Gs, dtype=np.float64)
         val_s = np.zeros(Gs, dtype=np.uint8)
 
         C.sceptre_fit_null_nb(
-            N,
+            N_fit,
             Gs,
             p,
-            col_ptr.ctypes.data,
-            row_idx.ctypes.data,
-            vals.ctypes.data,
-            Z.ctypes.data,
+            cptr_f.ctypes.data,
+            ridx_f.ctypes.data,
+            vals_f.ctypes.data,
+            Z_fit.ctypes.data,
             gam_s.ctypes.data,
             alp_s.ctypes.data,
             rinv_s.ctypes.data,
             rcorr_s.ctypes.data,
+            utot_s.ctypes.data,
+            atot_s.ctypes.data,
             val_s.ctypes.data,
             int(n_threads),
         )
+
+        if fit_rows is not None:
+            # Genes silent in NTCs (`val_s == 0`) that are expressed in perturbed cells (`nnz_full > 0`)
+            # receive a minimal baseline rate on `N_fit` so CRISPRa activations from 0 are still tested!
+            nnz_full = np.diff(col_ptr)
+            silent_ntc_expr = (val_s == 0) & (nnz_full > 0)
+            if np.any(silent_ntc_expr):
+                gam_s[silent_ntc_expr, 0] = np.log(0.5 / float(max(N_fit, 1)))
+                gam_s[silent_ntc_expr, 1:] = 0.0
+                alp_s[silent_ntc_expr] = 0.1
+                val_s[silent_ntc_expr] = 1
+
         gamma[out_pos] = gam_s
         alpha[out_pos] = alp_s
         rinv[out_pos] = rinv_s
         rcorr[out_pos] = rcorr_s
+        u_tot[out_pos] = utot_s
+        a_tot[out_pos] = atot_s
         valid[out_pos] = val_s
         csc_slabs.append((out_pos, col_ptr, row_idx, vals))
 
@@ -415,7 +497,7 @@ def _fit_stage1_nb_and_basis(
     for k in range(p):
         Phi_ext[:, k * R_eff : (k + 1) * R_eff] = Z[:, k : k + 1] * Phi
 
-    return csc_slabs, gamma, alpha, rinv, rcorr, valid, Phi_ext, Psi
+    return csc_slabs, gamma, alpha, rinv, rcorr, u_tot, a_tot, valid, Phi_ext, Psi
 
 
 def sceptre_crt(
@@ -450,7 +532,7 @@ def sceptre_crt(
         Sequence of `(guide, gene)` pairs, `dict[guide, list[gene]]`, or `DataFrame` when `pairs="cis"`.
     moi
         `"high"` (logistic propensity Bernoulli CRT across all cells) or `"low"` (propensity-stratified
-        permutation on `{perturbed U NTC}` pools).
+        permutation strictly on `{perturbed U NTC}` pools without contamination from other guides).
     n_resamples
         Number of synthetic conditional resamples `B` per guide (`default = 499`).
     fit_skew_normal
@@ -467,7 +549,7 @@ def sceptre_crt(
     prev_nt = sscm.get_num_threads()
     sscm.set_num_threads(max(1, int(n_threads)))
     try:
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_count_matrix(data, layer=layer)
         N, G_all = pm.n_obs, pm.n_vars
         D_csc, guide_names, ntc_idx = _parse_guides(guides, pm)
         P = D_csc.shape[1]
@@ -477,22 +559,42 @@ def sceptre_crt(
 
         Z = _build_perturb_covariates(pm, covariates)
         p = Z.shape[1]
+        p_sym = (p * (p + 1)) // 2
         B = int(n_resamples)
         W = (B + 1 + 63) // 64
         low_moi_flag = 1 if moi == "low" else 0
         fit_sn_flag = 1 if fit_skew_normal else 0
         ntc_contig = np.ascontiguousarray(ntc_idx, dtype=np.int32)
+        use_low_pool = (low_moi_flag == 1) and (len(ntc_contig) >= 1)
+        low_moi_eval = 1 if use_low_pool else 0
+        fit_rows_stage1 = ntc_contig if (low_moi_flag == 1 and len(ntc_contig) >= max(p + 1, 3)) else None
+        if use_low_pool:
+            is_ntc_u8 = np.zeros(N, dtype=np.uint8)
+            is_ntc_u8[ntc_contig] = 1
+            is_ntc_ptr = is_ntc_u8.ctypes.data
+        else:
+            is_ntc_u8 = None
+            is_ntc_ptr = 0
         C = _get_c_mod()
 
         is_cis_mode = (pairs == "cis") or (cis_pairs is not None)
         if is_cis_mode:
             if cis_pairs is None:
                 raise ValueError("cis_pairs must be provided when pairs='cis'")
-            pair_g_idx, pair_v_idx = _normalize_cis_pairs(cis_pairs, guide_names, pm.var_names)
-            n_pairs = len(pair_g_idx)
-            if n_pairs == 0:
+            orig_pair_g, orig_pair_v = _normalize_cis_pairs(cis_pairs, guide_names, pm.var_names)
+            if len(orig_pair_g) == 0:
                 empty_df = pd.DataFrame(columns=["guide", "gene", "log2fc", "stat", "pval", "padj", "n_perturbed"])
                 return DEResult(method="sceptre_crt", table=empty_df, runtime_s=time.perf_counter() - t0)
+
+            # Deduplicate identical (guide, gene) pairs so C11 per-guide `term1` never double-accumulates!
+            uniq_gv, inv_pairs = np.unique(
+                np.column_stack([orig_pair_g.astype(np.int64), orig_pair_v.astype(np.int64)]),
+                axis=0,
+                return_inverse=True,
+            )
+            pair_g_idx = uniq_gv[:, 0].astype(np.int32)
+            pair_v_idx = uniq_gv[:, 1].astype(np.int64)
+            n_pairs = len(pair_g_idx)
 
             uniq_genes, pair_v_local = np.unique(pair_v_idx, return_inverse=True)
             uniq_guides, pair_g_compact = np.unique(pair_g_idx, return_inverse=True)
@@ -500,15 +602,15 @@ def sceptre_crt(
             X_cis = pm.X_raw[:, uniq_genes]
             G_cis = len(uniq_genes)
 
-            csc_slabs, gamma, alpha, rinv, rcorr, valid, Phi_ext, Psi = _fit_stage1_nb_and_basis(
-                X_cis, Z, rank_r=16, n_threads=n_threads
+            csc_slabs, gamma, alpha, rinv, rcorr, u_tot, a_tot, valid, Phi_ext, Psi = _fit_stage1_nb_and_basis(
+                X_cis, Z, fit_rows=fit_rows_stage1, rank_r=16, n_threads=n_threads
             )
             R_eff = Psi.shape[1]
             pR = p * R_eff
 
-            stat_out = np.zeros(n_pairs, dtype=np.float64)
-            pval_out = np.ones(n_pairs, dtype=np.float64)
-            lfc_out = np.zeros(n_pairs, dtype=np.float64)
+            stat_u = np.zeros(n_pairs, dtype=np.float64)
+            pval_u = np.ones(n_pairs, dtype=np.float64)
+            lfc_u = np.zeros(n_pairs, dtype=np.float64)
 
             max_p_chunk = max(1, 16384 // (W * 64))
             P_act = len(uniq_guides)
@@ -523,6 +625,16 @@ def sceptre_crt(
 
                 mask_buf = np.zeros((N, P_chunk * W), dtype=np.uint64)
                 W_phi = np.zeros((P_chunk * W * 64, pR), dtype=np.float64)
+                if use_low_pool:
+                    Q_pool = np.zeros((P_chunk, p_sym * R_eff), dtype=np.float64)
+                    pool_sz = np.zeros(P_chunk, dtype=np.int64)
+                    q_pool_ptr = Q_pool.ctypes.data
+                    pool_sz_ptr = pool_sz.ctypes.data
+                else:
+                    Q_pool = None
+                    pool_sz = None
+                    q_pool_ptr = 0
+                    pool_sz_ptr = 0
 
                 C.sceptre_pack_crt(
                     N,
@@ -540,6 +652,8 @@ def sceptre_crt(
                     Phi_ext.ctypes.data,
                     mask_buf.ctypes.data,
                     W_phi.ctypes.data,
+                    q_pool_ptr,
+                    pool_sz_ptr,
                     int(seed),
                     int(gp0),
                     int(n_threads),
@@ -577,6 +691,8 @@ def sceptre_crt(
                     alp_s = np.ascontiguousarray(alpha[out_pos], dtype=np.float64)
                     rinv_s = np.ascontiguousarray(rinv[out_pos], dtype=np.float64)
                     rcorr_s = np.ascontiguousarray(rcorr[out_pos], dtype=np.float64)
+                    utot_s = np.ascontiguousarray(u_tot[out_pos], dtype=np.float64)
+                    atot_s = np.ascontiguousarray(a_tot[out_pos], dtype=np.float64)
                     val_s = np.ascontiguousarray(valid[out_pos], dtype=np.uint8)
                     psi_s = np.ascontiguousarray(Psi[out_pos], dtype=np.float64)
 
@@ -590,6 +706,7 @@ def sceptre_crt(
                         R_eff,
                         fit_sn_flag,
                         1,
+                        low_moi_eval,
                         col_ptr.ctypes.data,
                         row_idx.ctypes.data,
                         vals.ctypes.data,
@@ -598,31 +715,40 @@ def sceptre_crt(
                         alp_s.ctypes.data,
                         rinv_s.ctypes.data,
                         rcorr_s.ctypes.data,
+                        utot_s.ctypes.data,
+                        atot_s.ctypes.data,
                         val_s.ctypes.data,
                         psi_s.ctypes.data,
+                        d_ptr.ctypes.data,
                         mask_buf.ctypes.data,
                         W_phi.ctypes.data,
+                        is_ntc_ptr,
+                        q_pool_ptr,
+                        pool_sz_ptr,
                         pg_ptr.ctypes.data,
                         pg_loc.ctypes.data,
                         p_out.ctypes.data,
-                        stat_out.ctypes.data,
-                        pval_out.ctypes.data,
-                        lfc_out.ctypes.data,
+                        stat_u.ctypes.data,
+                        pval_u.ctypes.data,
+                        lfc_u.ctypes.data,
                         0,
                         0,
                         int(n_threads),
                     )
 
+            stat_out = stat_u[inv_pairs]
+            pval_out = pval_u[inv_pairs]
+            lfc_out = lfc_u[inv_pairs]
             n_pert_all = np.diff(D_csc.indptr).astype(np.int64)
             padj_out = bh_adjust(pval_out)
             df = pd.DataFrame({
-                "guide": guide_names[pair_g_idx],
-                "gene": pm.var_names[pair_v_idx],
+                "guide": guide_names[orig_pair_g],
+                "gene": pm.var_names[orig_pair_v],
                 "log2fc": lfc_out,
                 "stat": stat_out,
                 "pval": pval_out,
                 "padj": padj_out,
-                "n_perturbed": n_pert_all[pair_g_idx],
+                "n_perturbed": n_pert_all[orig_pair_g],
             })
             return DEResult(
                 method="sceptre_crt",
@@ -638,8 +764,8 @@ def sceptre_crt(
             )
 
         # Genome-wide TRANS screen across all P x G_all pairs
-        csc_slabs, gamma, alpha, rinv, rcorr, valid, Phi_ext, Psi = _fit_stage1_nb_and_basis(
-            pm.X_raw, Z, rank_r=16, n_threads=n_threads
+        csc_slabs, gamma, alpha, rinv, rcorr, u_tot, a_tot, valid, Phi_ext, Psi = _fit_stage1_nb_and_basis(
+            pm.X_raw, Z, fit_rows=fit_rows_stage1, rank_r=16, n_threads=n_threads
         )
         R_eff = Psi.shape[1]
         pR = p * R_eff
@@ -658,6 +784,16 @@ def sceptre_crt(
 
             mask_buf = np.zeros((N, P_chunk * W), dtype=np.uint64)
             W_phi = np.zeros((P_chunk * W * 64, pR), dtype=np.float64)
+            if use_low_pool:
+                Q_pool = np.zeros((P_chunk, p_sym * R_eff), dtype=np.float64)
+                pool_sz = np.zeros(P_chunk, dtype=np.int64)
+                q_pool_ptr = Q_pool.ctypes.data
+                pool_sz_ptr = pool_sz.ctypes.data
+            else:
+                Q_pool = None
+                pool_sz = None
+                q_pool_ptr = 0
+                pool_sz_ptr = 0
 
             C.sceptre_pack_crt(
                 N,
@@ -675,6 +811,8 @@ def sceptre_crt(
                 Phi_ext.ctypes.data,
                 mask_buf.ctypes.data,
                 W_phi.ctypes.data,
+                q_pool_ptr,
+                pool_sz_ptr,
                 int(seed),
                 int(gp0),
                 int(n_threads),
@@ -694,6 +832,7 @@ def sceptre_crt(
                         R_eff,
                         fit_sn_flag,
                         0,
+                        low_moi_eval,
                         col_ptr.ctypes.data,
                         row_idx.ctypes.data,
                         vals.ctypes.data,
@@ -702,10 +841,16 @@ def sceptre_crt(
                         alpha.ctypes.data,
                         rinv.ctypes.data,
                         rcorr.ctypes.data,
+                        u_tot.ctypes.data,
+                        a_tot.ctypes.data,
                         valid.ctypes.data,
                         Psi.ctypes.data,
+                        d_ptr.ctypes.data,
                         mask_buf.ctypes.data,
                         W_phi.ctypes.data,
+                        is_ntc_ptr,
+                        q_pool_ptr,
+                        pool_sz_ptr,
                         0,
                         0,
                         0,
@@ -724,6 +869,8 @@ def sceptre_crt(
                     alp_s = np.ascontiguousarray(alpha[out_pos], dtype=np.float64)
                     rinv_s = np.ascontiguousarray(rinv[out_pos], dtype=np.float64)
                     rcorr_s = np.ascontiguousarray(rcorr[out_pos], dtype=np.float64)
+                    utot_s = np.ascontiguousarray(u_tot[out_pos], dtype=np.float64)
+                    atot_s = np.ascontiguousarray(a_tot[out_pos], dtype=np.float64)
                     val_s = np.ascontiguousarray(valid[out_pos], dtype=np.uint8)
                     psi_s = np.ascontiguousarray(Psi[out_pos], dtype=np.float64)
 
@@ -737,6 +884,7 @@ def sceptre_crt(
                         R_eff,
                         fit_sn_flag,
                         0,
+                        low_moi_eval,
                         col_ptr.ctypes.data,
                         row_idx.ctypes.data,
                         vals.ctypes.data,
@@ -745,10 +893,16 @@ def sceptre_crt(
                         alp_s.ctypes.data,
                         rinv_s.ctypes.data,
                         rcorr_s.ctypes.data,
+                        utot_s.ctypes.data,
+                        atot_s.ctypes.data,
                         val_s.ctypes.data,
                         psi_s.ctypes.data,
+                        d_ptr.ctypes.data,
                         mask_buf.ctypes.data,
                         W_phi.ctypes.data,
+                        is_ntc_ptr,
+                        q_pool_ptr,
+                        pool_sz_ptr,
                         0,
                         0,
                         0,
@@ -765,8 +919,6 @@ def sceptre_crt(
 
         n_pert_all = np.diff(D_csc.indptr).astype(np.int64)
         flat_pval = pval_2d.ravel()
-        # Only adjust expressed genes so completely unexpressed genes don't inflate/distort BH if desired,
-        # while keeping valid finite p-values in [0, 1]
         padj_flat = bh_adjust(flat_pval)
         df = pd.DataFrame({
             "guide": np.repeat(guide_names, G_all),
@@ -788,6 +940,7 @@ def sceptre_crt(
                 "n_guides": P,
                 "n_genes": G_all,
                 "alpha_nb": alpha,
+                "ntc_pool_cells": int(len(ntc_contig)) if use_low_pool else 0,
             },
         )
     finally:
@@ -817,7 +970,7 @@ def rapid_glm_screen(
     prev_nt = sscm.get_num_threads()
     sscm.set_num_threads(max(1, int(n_threads)))
     try:
-        pm = prepare_matrix(data, layer=layer)
+        pm = _prepare_count_matrix(data, layer=layer)
         N, G_all = pm.n_obs, pm.n_vars
         D_csc, guide_names, _ = _parse_guides(guides, pm)
         P = D_csc.shape[1]
@@ -833,31 +986,39 @@ def rapid_glm_screen(
         W = (B + 1 + 63) // 64
         C = _get_c_mod()
 
-        csc_slabs, gamma, alpha, rinv, rcorr, valid, Phi_ext, Psi = _fit_stage1_nb_and_basis(
-            pm.X_raw, Z, rank_r=16, n_threads=n_threads
+        csc_slabs, gamma, alpha, rinv, rcorr, u_tot, a_tot, valid, Phi_ext, Psi = _fit_stage1_nb_and_basis(
+            pm.X_raw, Z, fit_rows=None, rank_r=16, n_threads=n_threads
         )
         R_eff = Psi.shape[1]
         pR = p * R_eff
 
-        # Construct shared covariate strata across all N cells (joint discrete-covariate + log_umi strata)
-        n_strata = min(24, max(1, N // 48))
+        # Construct shared covariate strata across all N cells (joint discrete-covariate + continuous UMI strata)
+        n_strata = min(24, max(1, N // 16))
         if p > 1:
-            # Separate binary/discrete covariates from continuous log_umi for clean joint stratification
-            umi_z = Z[:, 1]
-            if p > 3:
+            disc_cols: list[int] = []
+            cont_cols: list[int] = []
+            for k_col in range(1, p):
+                n_u = len(np.unique(np.round(Z[:, k_col], 6)))
+                if n_u <= 8:
+                    disc_cols.append(k_col)
+                else:
+                    cont_cols.append(k_col)
+            cont_z = Z[:, cont_cols[0]] if cont_cols else Z[:, 1]
+            if disc_cols:
                 disc_key = np.zeros(N, dtype=np.int64)
-                for k_col in range(3, min(p, 7)):
-                    disc_key = disc_key * 3 + (Z[:, k_col] > 0.0).astype(np.int64)
+                for k_col in disc_cols[:4]:
+                    _, col_codes = np.unique(np.round(Z[:, k_col], 6), return_inverse=True)
+                    disc_key = disc_key * 9 + col_codes.astype(np.int64)
                 uniq_d, d_inv = np.unique(disc_key, return_inverse=True)
                 n_d = len(uniq_d)
                 q_per_d = max(1, n_strata // max(n_d, 1))
-                # Sort by (discrete bucket, continuous log_umi)
-                ord_cells = np.lexsort((umi_z, d_inv)).astype(np.int32)
+                ord_cells = np.lexsort((cont_z, d_inv)).astype(np.int32)
                 n_strata = min(28, max(1, n_d * q_per_d))
             else:
-                ord_cells = np.argsort(umi_z, kind="mergesort").astype(np.int32)
+                ord_cells = np.argsort(cont_z, kind="mergesort").astype(np.int32)
         else:
             ord_cells = np.arange(N, dtype=np.int32)
+        n_strata = min(28, max(1, int(n_strata)))
 
         s_bounds = np.linspace(0, N, n_strata + 1, dtype=np.int64)
         cell_stratum = np.empty(N, dtype=np.int32)
@@ -919,6 +1080,7 @@ def rapid_glm_screen(
                         R_eff,
                         fit_tail,
                         0,
+                        0,
                         col_ptr.ctypes.data,
                         row_idx.ctypes.data,
                         vals.ctypes.data,
@@ -927,10 +1089,16 @@ def rapid_glm_screen(
                         alpha.ctypes.data,
                         rinv.ctypes.data,
                         rcorr.ctypes.data,
+                        u_tot.ctypes.data,
+                        a_tot.ctypes.data,
                         valid.ctypes.data,
                         Psi.ctypes.data,
+                        d_ptr.ctypes.data,
                         mask_buf.ctypes.data,
                         W_phi.ctypes.data,
+                        0,
+                        0,
+                        0,
                         0,
                         0,
                         0,
@@ -949,6 +1117,8 @@ def rapid_glm_screen(
                     alp_s = np.ascontiguousarray(alpha[out_pos], dtype=np.float64)
                     rinv_s = np.ascontiguousarray(rinv[out_pos], dtype=np.float64)
                     rcorr_s = np.ascontiguousarray(rcorr[out_pos], dtype=np.float64)
+                    utot_s = np.ascontiguousarray(u_tot[out_pos], dtype=np.float64)
+                    atot_s = np.ascontiguousarray(a_tot[out_pos], dtype=np.float64)
                     val_s = np.ascontiguousarray(valid[out_pos], dtype=np.uint8)
                     psi_s = np.ascontiguousarray(Psi[out_pos], dtype=np.float64)
 
@@ -962,6 +1132,7 @@ def rapid_glm_screen(
                         R_eff,
                         fit_tail,
                         0,
+                        0,
                         col_ptr.ctypes.data,
                         row_idx.ctypes.data,
                         vals.ctypes.data,
@@ -970,10 +1141,16 @@ def rapid_glm_screen(
                         alp_s.ctypes.data,
                         rinv_s.ctypes.data,
                         rcorr_s.ctypes.data,
+                        utot_s.ctypes.data,
+                        atot_s.ctypes.data,
                         val_s.ctypes.data,
                         psi_s.ctypes.data,
+                        d_ptr.ctypes.data,
                         mask_buf.ctypes.data,
                         W_phi.ctypes.data,
+                        0,
+                        0,
+                        0,
                         0,
                         0,
                         0,
