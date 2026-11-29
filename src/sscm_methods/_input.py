@@ -46,11 +46,11 @@ def prepare_matrix(
     target_sum: float = 1e4,
     size_factors: np.ndarray | None = None,
 ) -> PreparedMatrix:
-    """Normalize `SSCMMatrix`, `Store`, `AnnData`, `scipy.sparse`, or `ndarray` into a `PreparedMatrix`.
+    """Validate and wrap an SSCM-backed matrix into a zero-copy `PreparedMatrix`.
 
-    - If `data` is already an `SSCMMatrix` or `Store` (or `AnnData` whose `.X` / `.layers[layer]` is an
-      `SSCMMatrix`), **zero data bytes are copied** (`O(1)` view construction).
-    - If `data` is a `scipy.sparse` or dense count matrix, encodes into an in-memory `SSCMMatrix` once.
+    - Accepts `sscm.SSCMMatrix`, `sscm.Store`, lazy SSCM transform views, or `AnnData` whose
+      `.X` / `.layers[layer]` is an `SSCMMatrix` (`O(1)` zero-copy view construction).
+    - Non-SSCM inputs (`scipy.sparse` CSR/CSC, `numpy.ndarray`) raise `TypeError`.
     """
     obs_df: pd.DataFrame | None = None
     obs_names: np.ndarray | None = None
@@ -85,7 +85,7 @@ def prepare_matrix(
         raise TypeError(
             f"sscm_methods strictly requires an SSCM-backed matrix (sscm.SSCMMatrix, sscm.Store, "
             f"or AnnData backed by SSCMMatrix), got {type(raw_obj).__name__}. "
-            f"Convert inputs via `sscm.from_scipy(...)` or `sscm.read_h5ad(...)` first."
+            f"Convert inputs via `sscm.SSCMMatrix(...)` or `sscm.read_h5ad(...)` first."
         )
 
     n_obs, n_vars = int(X_raw.shape[0]), int(X_raw.shape[1])
