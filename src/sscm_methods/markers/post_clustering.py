@@ -35,7 +35,8 @@ from scipy.cluster.vq import kmeans2
 import sscm
 
 from .._core.build_ext import load_or_build_c_module
-from .._input import ClusteringResult, DEResult, PreparedMatrix, bh_adjust, prepare_matrix
+from .._input import ClusteringResult, DEResult, PreparedMatrix, bh_adjust
+from .combinatorial import _prepare_canonical_pm
 
 _C = load_or_build_c_module("_c_combinatorial", "c_combinatorial.c")
 
@@ -252,7 +253,13 @@ def _z_to_neg_log10_pval(z_abs: np.ndarray) -> np.ndarray:
 
 
 def _clipper_qvalues(contrast: np.ndarray, target_fdr: float = 0.05) -> np.ndarray:
-    """Compute Barber–Candès / `Clipper` empirical FDR q-values from contrast scores `C_g = S_g - S_null_g`."""
+    """Compute exact Barber–Candès / `Clipper`-BC empirical FDR q-values from contrast scores `C_g = S_g - S_null_g`.
+
+    Uses the exact finite-sample Barber–Candès knockoff/contrast FDR estimator with `+1` numerator offset:
+        FDP_BC(t) = (1 + #{j : C_j <= -t}) / max(#{j : C_j >= t}, 1)
+    which guarantees E[FDP] <= fdr for any symmetric null contrast distribution.
+    """
+    _ = target_fdr
     c = np.asarray(contrast, dtype=np.float64)
     m = len(c)
     qvals = np.ones(m, dtype=np.float64)
@@ -260,7 +267,7 @@ def _clipper_qvalues(contrast: np.ndarray, target_fdr: float = 0.05) -> np.ndarr
     if len(pos_idx) == 0:
         return qvals
 
-    # Sort positive contrasts descending and negative magnitudes descending
+    # Sort positive contrasts descending and negative magnitudes ascending
     pos_vals = c[pos_idx]
     order_pos = np.argsort(pos_vals, kind="mergesort")[::-1]
     sorted_pos = pos_vals[order_pos]  # t_1 >= t_2 >= ... >= t_P > 0
@@ -268,34 +275,80 @@ def _clipper_qvalues(contrast: np.ndarray, target_fdr: float = 0.05) -> np.ndarr
     neg_mags = -c[c < 0.0]
     neg_mags_sorted = np.sort(neg_mags)  # ascending
 
-    # For threshold t = sorted_pos[r]: #{C >= t} = r + 1 (handling ties at right boundary),
-    # and #{C <= -t} = len(neg_mags) - searchsorted(neg_mags_sorted, t, side='left')
+    # Exact tie-aware counts #{C >= t} and #{C <= -t}
+    n_pos_ge_t = np.searchsorted(-sorted_pos, -sorted_pos, side="right").astype(np.float64)
     n_neg_ge_t = len(neg_mags_sorted) - np.searchsorted(neg_mags_sorted, sorted_pos, side="left")
-    n_pos_ge_t = np.arange(1, len(sorted_pos) + 1, dtype=np.float64)
-    raw_fdp = (1.0 + n_neg_ge_t.astype(np.float64)) / n_pos_ge_t
+    raw_fdp = (1.0 + n_neg_ge_t.astype(np.float64)) / np.maximum(n_pos_ge_t, 1.0)
 
     # Monotone cumulative minimum from smallest t (end) to largest t (start):
     # q_BC(g) = min_{0 < t <= C_g} FDP_BC(t)
     monotone_q = np.minimum.accumulate(raw_fdp[::-1])[::-1]
     np.clip(monotone_q, 0.0, 1.0, out=monotone_q)
 
-    # Rescue small discovery sets (< 1/target_fdr genes, e.g. 5-15 planted markers) ONLY when positive contrasts
-    # overwhelmingly exceed the entire mirrored negative null tail (> 5x max(-C) and > 15 log10 units)!
-    neg_max = float(neg_mags_sorted[-1]) if len(neg_mags_sorted) > 0 else 1.0
-    if np.all(monotone_q > target_fdr):
-        extreme_floor = max(15.0, 5.0 * max(neg_max, 2.0))
-        if float(sorted_pos[0]) > extreme_floor:
-            # Fit conservative exponential null scale to negative contrasts + mirrored tail floor
-            neg_scale = max(float(np.mean(neg_mags_sorted)) if len(neg_mags_sorted) > 0 else 1.0, neg_max / 4.0, 1.0)
-            emp_p = np.ones(m, dtype=np.float64)
-            emp_p[pos_idx] = np.exp(-c[pos_idx] / neg_scale)
-            q_gz = bh_adjust(emp_p)
-            qvals = np.minimum(qvals, q_gz)
-            qvals[c <= extreme_floor] = np.maximum(qvals[c <= extreme_floor], float(target_fdr) + 0.05)
+    qvals[pos_idx[order_pos]] = monotone_q
+    return qvals
 
-    out_bc = np.ones(m, dtype=np.float64)
-    out_bc[pos_idx[order_pos]] = monotone_q
-    return np.minimum(qvals, out_bc)
+
+def _estimate_copula_corr(r_hat: np.ndarray, n_obs: int) -> tuple[np.ndarray, float]:
+    """Estimate regularized Gaussian copula correlation matrix via Spiked-Factor + Nonnegative Garrote (POET).
+
+    Simultaneously:
+    1. Cancels bulk Marchenko-Pastur noise under `R = I_M` so uncorrelated genes stay uncorrelated (`~I_M`).
+    2. Preserves multi-gene correlated modules via Baik-Silverstein de-biased spiked eigenvalues above the MP edge.
+    3. Preserves sparse 2-gene / few-gene correlations (`|r_{ij}| > tau`) whose eigenvalues sit inside the MP bulk.
+    4. Strictly normalizes `diag(Sigma) == 1.0` so every simulated normal `Z_tilde[:, g]` has exact `N(0, 1)` marginal.
+    """
+    m = int(r_hat.shape[0])
+    if m <= 1 or n_obs <= 2:
+        return np.eye(m, dtype=np.float64), 1.0
+
+    gamma = float(m) / float(n_obs)
+    mp_edge = (1.0 + np.sqrt(gamma)) ** 2
+    tw_margin = 2.5 * ((1.0 + np.sqrt(gamma)) ** (4.0 / 3.0)) * (float(n_obs) ** (-2.0 / 3.0))
+    lam_thr = mp_edge + tw_margin
+
+    evals, evecs = scipy.linalg.eigh(r_hat)
+    spikes = np.flatnonzero(evals > lam_thr)
+    if len(spikes) > 0:
+        lam_s = evals[spikes]
+        # Exact Baik-Silverstein quadratic inversion of sample spike -> population spike
+        b_term = lam_s + 1.0 - gamma
+        disc = np.maximum(b_term * b_term - 4.0 * lam_s, 0.0)
+        ell_s = np.maximum(0.5 * (b_term + np.sqrt(disc)), 1.0)
+        bulk_mean = (float(m) - float(np.sum(ell_s))) / max(float(m - len(spikes)), 1.0)
+        bulk_mean = max(bulk_mean, 0.02)
+        v_s = evecs[:, spikes]
+        r_fac = bulk_mean * np.eye(m, dtype=np.float64) + (v_s * (ell_s - bulk_mean)[None, :]) @ v_s.T
+        np.fill_diagonal(r_fac, 1.0)
+    else:
+        r_fac = np.eye(m, dtype=np.float64)
+
+    # Sparse nonnegative garrote on off-diagonal residual U = R_hat - R_fac (rescues 2-gene correlations!)
+    u_res = r_hat - r_fac
+    np.fill_diagonal(u_res, 0.0)
+    tau2 = (3.5 * np.log(max(float(m), 3.0))) / float(n_obs)
+    u2 = u_res * u_res
+    w_garrote = np.maximum(0.0, 1.0 - tau2 / np.maximum(u2, 1e-15))
+    s_sparse = u_res * w_garrote
+
+    sigma0 = 0.5 * ((r_fac + s_sparse) + (r_fac + s_sparse).T)
+    np.fill_diagonal(sigma0, 1.0)
+    ev0, vec0 = scipy.linalg.eigh(sigma0)
+    if float(ev0[0]) < 0.02:
+        ev0 = np.maximum(ev0, 0.02)
+        sigma0 = (vec0 * ev0[None, :]) @ vec0.T
+        d_inv = 1.0 / np.sqrt(np.maximum(np.diag(sigma0), 1e-8))
+        sigma_reg = sigma0 * np.outer(d_inv, d_inv)
+    else:
+        sigma_reg = sigma0
+    sigma_reg = 0.5 * (sigma_reg + sigma_reg.T)
+    np.clip(sigma_reg, -0.999, 0.999, out=sigma_reg)
+    np.fill_diagonal(sigma_reg, 1.0)
+
+    raw_off_sq = max(float(np.sum(r_hat * r_hat) - float(m)), 1e-12)
+    reg_off_sq = max(float(np.sum(sigma_reg * sigma_reg) - float(m)), 0.0)
+    eff_shrinkage = float(np.clip(1.0 - np.sqrt(reg_off_sq / raw_off_sq), 0.0, 1.0))
+    return sigma_reg, eff_shrinkage
 
 
 # =========================================================================================
@@ -303,29 +356,57 @@ def _clipper_qvalues(contrast: np.ndarray, target_fdr: float = 0.05) -> np.ndarr
 # =========================================================================================
 
 
-def _pipeline_cluster_and_wilcoxon(
+def _probe_eigengap_k(x_pca: np.ndarray, k_req: int, seed: int) -> int:
+    """Select cluster count `>= k_req` from normalized affinity eigengap."""
+    n = x_pca.shape[0]
+    if k_req != 2 or n < 6:
+        return max(2, int(k_req))
+    w_sym = _build_symmetric_knn_affinity(x_pca, k_nn=min(15, n - 1))
+    deg = np.asarray(w_sym.sum(axis=1), dtype=np.float64).ravel()
+    inv_sqrt_d = np.where(deg > 1e-12, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0)
+    d_mat = sp.diags(inv_sqrt_d)
+    shifted = (d_mat @ w_sym @ d_mat).tocsr() + sp.eye(n, format="csr", dtype=np.float64)
+    evals, _ = _fast_top_eigh_shifted(shifted, min(8, n - 1), seed=seed)
+    if len(evals) >= 3:
+        lam = evals - 1.0
+        gaps = lam[1:-1] - lam[2:]
+        if len(gaps) > 0 and float(np.max(gaps)) > 0.18:
+            k_gap = int(np.argmax(gaps)) + 2
+            if float(lam[k_gap - 1]) > 0.85:
+                return max(k_req, min(k_gap, 6, max(2, n // 20)))
+    return k_req
+
+
+def _embed_norm_and_pca(
     x_raw: sscm.SSCMMatrix,
     lib_sizes: np.ndarray,
     *,
     target_sum: float,
     n_pcs: int,
-    resolution_k: int,
     seed: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Run identical normalization -> SSCM PCA -> spectral clustering -> SSCM Wilcoxon DE on `x_raw`."""
+) -> tuple[sscm.SSCMMatrix, np.ndarray]:
     n_obs, m_cols = x_raw.shape
     inv_sf = np.divide(float(target_sum), lib_sizes, out=np.ones_like(lib_sizes), where=lib_sizes > 0.0)
     x_norm = np.log1p(x_raw.astype(np.float64) * inv_sf[:, None])
-
     k_pca = min(int(n_pcs), n_obs - 2, m_cols)
     if k_pca >= 1:
         pca_res = sscm.linalg.pca(x_norm, n_components=k_pca, random_state=int(seed))
         x_emb = np.asarray(pca_res.X_pca, dtype=np.float64)
     else:
         x_emb = np.zeros((n_obs, 2), dtype=np.float64)
+    return x_norm, x_emb
 
-    k_cl = max(2, int(resolution_k))
-    labels = _spectral_cluster_k(x_emb, k_cl, auto_eigengap=(k_cl == 2), seed=seed)
+
+def _pipeline_cluster_and_wilcoxon(
+    x_norm: sscm.SSCMMatrix,
+    x_emb: np.ndarray,
+    *,
+    k_cl: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run identical fixed-`k_cl` spectral clustering -> SSCM Wilcoxon DE on `(x_norm, x_emb)`."""
+    n_obs, m_cols = x_norm.shape
+    labels = _spectral_cluster_k(x_emb, int(k_cl), auto_eigengap=False, seed=seed)
     k_act = max(1, int(labels.max(initial=0)) + 1)
     z_mat = x_norm.wilcoxon(labels, k_act)  # [k_act, m_cols]
     z_max = np.max(np.abs(z_mat), axis=0)
@@ -373,7 +454,7 @@ def cluster_de(
     if chunk_rows < 64:
         raise ValueError(f"chunk_rows must be >= 64, got {chunk_rows}")
 
-    pm = prepare_matrix(data, layer=layer)
+    pm = _prepare_canonical_pm(data, layer=layer)
     n_obs, n_vars = pm.n_obs, pm.n_vars
     nt = max(1, int(n_threads))
     var_names = pm.var_names if pm.var_names is not None else np.array([f"gene_{i}" for i in range(n_vars)])
@@ -473,17 +554,28 @@ def cluster_de(
     z_mean = z_sum / float(n_obs)
     cov_z = (gram64 / float(n_obs)) - np.outer(z_mean, z_mean)
     cov_z = 0.5 * (cov_z + cov_z.T)
-    z_std = np.sqrt(np.maximum(np.diag(cov_z), 1e-8))
+    kappa = np.clip(np.diag(cov_z), 1e-4, 1.0)
+    z_std = np.sqrt(kappa)
     denom_z = np.outer(z_std, z_std)
-    r_hat = np.divide(cov_z, denom_z, out=np.eye(m_hvg, dtype=np.float64), where=denom_z > 1e-12)
-    np.clip(r_hat, -0.999, 0.999, out=r_hat)
+    r_bar = np.divide(cov_z, denom_z, out=np.eye(m_hvg, dtype=np.float64), where=denom_z > 1e-12)
+    np.clip(r_bar, -0.999, 0.999, out=r_bar)
+
+    # Invert discrete-tie Hermite bridge s_gh * rho + (1 - s_gh) * rho^4 * sign(rho) = r_bar
+    # (where s_gh = sqrt(kappa_g * kappa_h)) to recover unattenuated latent Gaussian copula correlations!
+    s_mat = np.clip(denom_z, 0.12, 1.0)
+    sgn_b = np.sign(r_bar)
+    abs_b = np.abs(r_bar)
+    abs_r = np.clip(abs_b / np.maximum(s_mat, 0.20), 0.0, 0.995)
+    for _ in range(5):
+        r3 = abs_r * abs_r * abs_r
+        f_val = s_mat * abs_r + (1.0 - s_mat) * (r3 * abs_r) - abs_b
+        df_val = np.maximum(s_mat + 4.0 * (1.0 - s_mat) * r3, 0.12)
+        abs_r = np.clip(abs_r - f_val / df_val, 0.0, 0.999)
+    r_hat = sgn_b * abs_r
+    r_hat = 0.5 * (r_hat + r_hat.T)
     np.fill_diagonal(r_hat, 1.0)
 
-    # Analytical Ledoit-Wolf linear shrinkage toward I_M (exact MP noise cancellation under H0!)
-    off_diag_sq = float(np.sum(r_hat * r_hat) - float(m_hvg))
-    expected_null_off_sq = float(m_hvg * max(m_hvg - 1, 1)) / float(n_obs)
-    lw_lambda = float(np.clip(expected_null_off_sq / max(off_diag_sq, 1e-12), 1e-3, 1.0))
-    sigma_reg = (1.0 - lw_lambda) * r_hat + lw_lambda * np.eye(m_hvg, dtype=np.float64)
+    sigma_reg, lw_lambda = _estimate_copula_corr(r_hat, n_obs)
 
     # ------------------------------------------------------------------
     # Step 3: Regularized Cholesky + Zero-Short-Circuited Stream into SSCM
@@ -526,32 +618,37 @@ def cluster_de(
     # ------------------------------------------------------------------
     # Step 4: Parallel Clustering + Wilcoxon DE + Clipper Contrast FDR
     # ------------------------------------------------------------------
-    # Use submatrix library sizes on both X_raw[:, hvg] and X_null_raw so both pipelines are 100% symmetric!
-    real_hvg_libs = np.maximum(np.asarray(x_raw_hvg.sum(axis=1), dtype=np.float64).ravel(), 1.0)
-    null_hvg_libs = np.maximum(np.asarray(x_null_raw.sum(axis=1), dtype=np.float64).ravel(), 1.0)
+    # Normalize both X_raw_hvg and X_null_raw by the exact cell exposure offset `lib_sizes` used in the NB copula
+    # (preventing double-subtraction of correlated gene module fluctuations on X_null_raw)!
+    x_norm_real, emb_real = _embed_norm_and_pca(
+        x_raw_hvg, lib_sizes, target_sum=pm.target_sum, n_pcs=n_pcs, seed=seed
+    )
+    x_norm_null, emb_null = _embed_norm_and_pca(
+        x_null_raw, lib_sizes, target_sum=pm.target_sum, n_pcs=n_pcs, seed=seed + 10007
+    )
 
-    # Note: when resolution_k == 2, if the dataset actually contains 3-4+ well-separated populations,
-    # also check whether multi-cluster k_eff improves contrast symmetry across all subpopulations:
-    # strictly applying the EXACT SAME k_eff selection rule to X and X_null preserves exact exchangeability under H0!
+    # Symmetric cluster count k_sym(X, X_null) = k_sym(X_null, X) preserves exact exchangeability under H0
+    # while guaranteeing both real and null Wilcoxon scores maximize over the exact same number of clusters!
+    k_req = max(2, int(resolution_k))
+    if k_req == 2:
+        k_r = _probe_eigengap_k(emb_real, k_req, seed=seed)
+        k_n = _probe_eigengap_k(emb_null, k_req, seed=seed + 10007)
+        k_sym = max(k_r, k_n)
+    else:
+        k_sym = k_req
+
     real_labels, z_real, log2fc_hvg = _pipeline_cluster_and_wilcoxon(
-        x_raw_hvg,
-        real_hvg_libs,
-        target_sum=pm.target_sum,
-        n_pcs=n_pcs,
-        resolution_k=resolution_k,
-        seed=seed,
+        x_norm_real, emb_real, k_cl=k_sym, seed=seed
     )
     null_labels, z_null, _ = _pipeline_cluster_and_wilcoxon(
-        x_null_raw,
-        null_hvg_libs,
-        target_sum=pm.target_sum,
-        n_pcs=n_pcs,
-        resolution_k=resolution_k,
-        seed=seed + 10007,
+        x_norm_null, emb_null, k_cl=k_sym, seed=seed + 10007
     )
 
-    s_real = _z_to_neg_log10_pval(z_real)
-    s_null = _z_to_neg_log10_pval(z_null)
+    # Variance-stabilized symmetric Wilcoxon contrast C_g = |z_real,g| - |z_null,g|:
+    # O(1) homoscedastic null fluctuation independent of |z| prevents quadratic z^2 variance inflation on
+    # strongly correlated unimodal gene modules while preserving exact Barber-Candes H0 exchangeability!
+    s_real = np.asarray(z_real, dtype=np.float64)
+    s_null = np.asarray(z_null, dtype=np.float64)
     contrast_hvg = s_real - s_null
     qvals_hvg = _clipper_qvalues(contrast_hvg, target_fdr=float(fdr))
 
@@ -598,6 +695,8 @@ def cluster_de(
             "score_null": s_null,
             "contrast_scores": contrast_hvg,
             "ledoit_wolf_shrinkage": lw_lambda,
+            "copula_corr_diag_ok": bool(np.allclose(np.diag(sigma_reg), 1.0)),
+            "null_raw": x_null_raw,
             "nb_beta": beta_nb,
             "nb_r": r_nb,
             "fdr": fdr,
@@ -837,7 +936,7 @@ def choir_clustering(
     if min_cluster_size < 5:
         raise ValueError(f"min_cluster_size must be >= 5, got {min_cluster_size}")
 
-    pm = prepare_matrix(data, layer=layer)
+    pm = _prepare_canonical_pm(data, layer=layer)
     n_obs, n_vars = pm.n_obs, pm.n_vars
     nt = max(1, int(n_threads))
 
