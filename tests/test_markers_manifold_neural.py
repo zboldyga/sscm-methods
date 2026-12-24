@@ -34,7 +34,7 @@ from sscm_methods.markers.neural_panel import _extract_distinct_panel_from_theta
 
 def _make_sscm_from_counts(counts: np.ndarray) -> sscm.SSCMMatrix:
     csr = sp.csr_matrix(np.asarray(counts, dtype=np.int32))
-    return sscm.SSCMMatrix(sscm.encode_csr(csr), dtype=np.int32)
+    return sscm.SSCMMatrix(sscm.Store.from_csr(csr), dtype=np.int32)
 
 
 def _dense_log1p_norm(counts: np.ndarray, target_sum: float = 1e4) -> np.ndarray:

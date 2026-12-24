@@ -1204,8 +1204,8 @@ def test_noncontiguous_multitile_permuted_and_transposed_sscm_views() -> None:
     counts[:, -1] = 2
 
     csr_full = sp.csr_matrix(counts)
-    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32, max_tile_cols=128, tile_rows=64)
-    X_full_from_T = sscm.SSCMMatrix(sp.csr_matrix(counts.T), dtype=np.int32, max_tile_cols=128, tile_rows=64).T
+    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32, tile_height=64)
+    X_full_from_T = sscm.SSCMMatrix(sp.csr_matrix(counts.T), dtype=np.int32, tile_height=64).T
 
     # Non-contiguous permuted rows + permuted/strided columns across multiple SSCM tiles
     row_idx = rng.permutation(N_full)[:280]

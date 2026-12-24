@@ -19,6 +19,9 @@
 #endif
 #include <Accelerate/Accelerate.h>
 #define SM_HAS_CBLAS 1
+#elif defined(SM_USE_OPENBLAS)
+#include <cblas.h>
+#define SM_HAS_CBLAS 1
 #endif
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)

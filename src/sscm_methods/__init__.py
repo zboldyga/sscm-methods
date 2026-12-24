@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from . import de, markers
 from ._input import ClusteringResult, DEResult, PanelResult, PreparedMatrix, bh_adjust, prepare_matrix
+from ._spatial import morans_i, prepare_spatial_graph, spatial_lag
+from ._wilcoxon import wilcoxon
 
 __version__ = "0.1.0"
 
@@ -35,5 +37,9 @@ __all__ = [
     "bh_adjust",
     "de",
     "markers",
+    "morans_i",
     "prepare_matrix",
+    "prepare_spatial_graph",
+    "spatial_lag",
+    "wilcoxon",
 ]

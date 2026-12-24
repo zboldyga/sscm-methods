@@ -272,10 +272,10 @@ def scvi_de(
         bs_eff = max(16, min(int(batch_size), max(32, N // 10)))
 
         # Extract canonical CSR arrays via SSCM C multi-threaded decoder
-        ip_raw, idx_raw, dat_raw = X_train._tocsr_raw(indptr_i64=True)
-        indptr = np.ascontiguousarray(ip_raw, dtype=np.int64)
-        indices = np.ascontiguousarray(idx_raw, dtype=np.int32)
-        vals = np.ascontiguousarray(dat_raw, dtype=np.int32)
+        csr_tr = X_train.tocsr()
+        indptr = np.ascontiguousarray(csr_tr.indptr, dtype=np.int64)
+        indices = np.ascontiguousarray(csr_tr.indices, dtype=np.int32)
+        vals = np.ascontiguousarray(csr_tr.data, dtype=np.int32)
 
         gene_sums = np.asarray(X_train.sum(axis=0), dtype=np.float64).ravel()
         rng = np.random.default_rng(seed)

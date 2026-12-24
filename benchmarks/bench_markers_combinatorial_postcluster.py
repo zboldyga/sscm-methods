@@ -366,7 +366,6 @@ def bench_cluster_de(
     t_sscm = time.perf_counter() - t0
 
     # Baseline: SciPy/NumPy scDesign3 + Clipper (dense NB CDF quantile residuals + Cholesky + nbinom.ppf + DE)
-    t_b0 = time.perf_counter()
     dense_x = csr_raw.toarray()
     sum_lib = float(lib_sizes.sum())
     col_sums = dense_x.sum(axis=0).astype(np.float64)

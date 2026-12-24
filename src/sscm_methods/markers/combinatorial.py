@@ -566,7 +566,7 @@ def nsforest_markers(
 
     # Step 1: 1-pass group_reduce zero-median filter + C11 exact quickselect medians + BES
     clust_counts = np.bincount(codes, minlength=n_clusters)
-    red = pm.X_norm.group_reduce(codes, n_clusters, want_nnz=True, want_sum=True, want_sumsq=False)
+    red = pm.X_norm.group_reduce(codes, n_clusters, nnz=True, sum=True, sumsq=False)
     gnnz = red["nnz"]
     gsum = red["sum"]
     tot_sum_all = gsum.sum(axis=0)

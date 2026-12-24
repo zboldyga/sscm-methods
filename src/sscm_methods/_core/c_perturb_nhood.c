@@ -482,7 +482,7 @@ static inline void sm_eval_exp_zgam(int64_t N, int p, const double *Z, const dou
         if (eta < -22.0) eta = -22.0;
         mu_buf[i] = eta;
     }
-#ifdef SM_HAS_CBLAS
+#if defined(__APPLE__)
     for (int64_t off = 0; off < N; off += 1048576) {
         int chunk = (int)((N - off < 1048576) ? (N - off) : 1048576);
         vvexp(mu_buf + off, mu_buf + off, &chunk);
@@ -625,7 +625,7 @@ static void sceptre_nb_worker(void *vctx, int64_t g, int tid) {
         }
 
         for (int64_t i = 0; i < N; i++) tmp_buf[i] = theta + mu_buf[i];
-#ifdef SM_HAS_CBLAS
+#if defined(__APPLE__)
         for (int64_t off = 0; off < N; off += 1048576) {
             int chunk = (int)((N - off < 1048576) ? (N - off) : 1048576);
             vvlog(tmp_buf + off, tmp_buf + off, &chunk);
@@ -1271,20 +1271,32 @@ static inline void sceptre_score_one_pair(
 
     double z_obs = z_buf[0];
     const double *z_null = z_buf + 1;
+    int do_sn = fit_sn & 1;
+    int side_enc = (fit_sn >> 2) & 3;
+    int side_code = (side_enc == 0) ? 0 : (side_enc - 2); /* 1->-1 (left), 2->0 (both), 3->+1 (right) */
 
-    /* Empirical two-sided randomization p-value (Phipson & Smyth 2010 — strictly >= 1/(B+1)) */
+    /* Empirical randomization p-value (Phipson & Smyth 2010 — strictly >= 1/(B+1)) */
     double abs_obs = fabs(z_obs);
-    int n_ge = 0;
+    int n_ge = 0, n_le = 0, n_rt = 0;
     double mean_null = 0.0;
     for (int b = 0; b < B; b++) {
         mean_null += z_null[b];
         if (fabs(z_null[b]) >= abs_obs - 1e-13) n_ge++;
+        if (z_null[b] <= z_obs + 1e-13) n_le++;
+        if (z_null[b] >= z_obs - 1e-13) n_rt++;
     }
     mean_null /= (double)(B > 0 ? B : 1);
-    double p_emp = (double)(1 + n_ge) / (double)(B + 1);
+    double p_emp;
+    if (side_code == -1) {
+        p_emp = (double)(1 + n_le) / (double)(B + 1);
+    } else if (side_code == 1) {
+        p_emp = (double)(1 + n_rt) / (double)(B + 1);
+    } else {
+        p_emp = (double)(1 + n_ge) / (double)(B + 1);
+    }
     double p_final = p_emp;
 
-    if (fit_sn && B >= 30) {
+    if (do_sn && B >= 30) {
         double var_null = 0.0;
         for (int b = 0; b < B; b++) {
             double d = z_null[b] - mean_null;
@@ -1292,11 +1304,25 @@ static inline void sceptre_score_one_pair(
         }
         double sd_null = sqrt(var_null / (double)(B - 1));
         if (sd_null > 1e-5) {
-            double z_std = fabs(z_obs - mean_null) / sd_null;
-            if (z_std > 1.95) {
+            double z_std = (z_obs - mean_null) / sd_null;
+            int tail_far = (side_code == 0) ? (fabs(z_std) > 1.95)
+                         : ((side_code == 1) ? (z_std > 1.65) : (z_std < -1.65));
+            if (tail_far) {
                 double xi_sn, om_sn, al_sn;
                 if (sm_fit_skew_normal(z_null, B, 1, &xi_sn, &om_sn, &al_sn) == 0) {
-                    p_final = sm_skewnorm_pval(z_obs, xi_sn, om_sn, al_sn);
+                    if (side_code == 0) {
+                        p_final = sm_skewnorm_pval(z_obs, xi_sn, om_sn, al_sn);
+                    } else if (side_code == 1) {
+                        double u = (z_obs - xi_sn) / om_sn;
+                        p_final = (u >= 0.0) ? sm_skewnorm_lower_neg(u, -al_sn)
+                                             : (1.0 - sm_skewnorm_lower_neg(-u, al_sn));
+                        if (p_final < 1e-300) p_final = 1e-300;
+                        if (p_final > 1.0) p_final = 1.0;
+                    } else {
+                        p_final = sm_skewnorm_cdf(z_obs, xi_sn, om_sn, al_sn);
+                        if (p_final < 1e-300) p_final = 1e-300;
+                        if (p_final > 1.0) p_final = 1.0;
+                    }
                 }
             }
         }
@@ -1627,6 +1653,2292 @@ static void sceptre_crt_eval_worker(void *vctx, int64_t g_rel, int tid) {
             }
         }
     }
+}
+
+/* =========================================================================================
+ * SECTION 1B: Exact SCEPTRE (v0.99.1) Full Score Test, Multi-Stage Resampling & MoM SN
+ * ========================================================================================= */
+
+#ifndef SM_PI_CONST
+#define SM_PI_CONST 3.14159265358979323846
+#endif
+
+static inline void sm_vec_exp_inplace(int64_t n, double *buf) {
+#if defined(__APPLE__)
+    for (int64_t off = 0; off < n; off += 1048576) {
+        int chunk = (int)((n - off < 1048576) ? (n - off) : 1048576);
+        vvexp(buf + off, buf + off, &chunk);
+    }
+#else
+    for (int64_t i = 0; i < n; i++) buf[i] = exp(buf[i]);
+#endif
+}
+
+static inline void sm_vec_log_inplace(int64_t n, double *buf) {
+#if defined(__APPLE__)
+    for (int64_t off = 0; off < n; off += 1048576) {
+        int chunk = (int)((n - off < 1048576) ? (n - off) : 1048576);
+        vvlog(buf + off, buf + off, &chunk);
+    }
+#else
+    for (int64_t i = 0; i < n; i++) buf[i] = log(buf[i]);
+#endif
+}
+
+static inline double sm_digamma_exact(double x) {
+    double res = 0.0;
+    while (x < 12.0) {
+        res -= 1.0 / x;
+        x += 1.0;
+    }
+    double r = 1.0 / x;
+    double r2 = r * r;
+    res += log(x) - 0.5 * r
+        - r2 * ((1.0 / 12.0) - r2 * ((1.0 / 120.0) - r2 * ((1.0 / 252.0) - r2 * (1.0 / 240.0))));
+    return res;
+}
+
+static inline double sm_trigamma_exact(double x) {
+    double res = 0.0;
+    while (x < 12.0) {
+        res += 1.0 / (x * x);
+        x += 1.0;
+    }
+    double r = 1.0 / x;
+    double r2 = r * r;
+    res += r + 0.5 * r2
+        + r2 * r * ((1.0 / 6.0) - r2 * ((1.0 / 30.0) - r2 * ((1.0 / 42.0) - r2 * (1.0 / 30.0))));
+    return res;
+}
+
+static inline double sm_skewnorm_sf(double z, double xi, double omega, double alpha) {
+    double u = (z - xi) / omega;
+    return (u >= 0.0) ? sm_skewnorm_lower_neg(u, -alpha) : (1.0 - sm_skewnorm_lower_neg(-u, alpha));
+}
+
+static int sceptre_cmp_dbl_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da < db) ? -1 : (da > db ? 1 : 0);
+}
+
+/* Rank-safe PSD Cholesky factorization A[p x p] -> upper-triangular R without ridge bias */
+static inline int sm_chol_psd(int p, double *A, uint8_t *pivot_ok) {
+    double dmax = 0.0;
+    for (int i = 0; i < p; i++) {
+        if (A[i * p + i] > dmax) dmax = A[i * p + i];
+    }
+    if (!(dmax > 0.0) || !isfinite(dmax)) {
+        for (int i = 0; i < p; i++) pivot_ok[i] = 0;
+        memset(A, 0, (size_t)(p * p) * sizeof(double));
+        return 0;
+    }
+    double tol = 1e-13 * dmax;
+    int rank = 0;
+    for (int i = 0; i < p; i++) {
+        double sum_ii = A[i * p + i];
+        for (int k = 0; k < i; k++) {
+            if (pivot_ok[k]) sum_ii -= A[k * p + i] * A[k * p + i];
+        }
+        if (!(sum_ii > tol) || !isfinite(sum_ii)) {
+            pivot_ok[i] = 0;
+            for (int j = i; j < p; j++) A[i * p + j] = 0.0;
+            for (int j = i + 1; j < p; j++) A[j * p + i] = 0.0;
+        } else {
+            pivot_ok[i] = 1;
+            rank++;
+            double r_ii = sqrt(sum_ii);
+            A[i * p + i] = r_ii;
+            double inv_rii = 1.0 / r_ii;
+            for (int j = i + 1; j < p; j++) {
+                double s = A[i * p + j];
+                for (int k = 0; k < i; k++) {
+                    if (pivot_ok[k]) s -= A[k * p + i] * A[k * p + j];
+                }
+                A[i * p + j] = s * inv_rii;
+                A[j * p + i] = 0.0;
+            }
+        }
+    }
+    return rank;
+}
+
+static inline void sm_chol_psd_solve(int p, const double *R, const uint8_t *pivot_ok, double *b) {
+    for (int i = 0; i < p; i++) {
+        if (!pivot_ok[i]) {
+            b[i] = 0.0;
+            continue;
+        }
+        double s = b[i];
+        for (int k = 0; k < i; k++) {
+            if (pivot_ok[k]) s -= R[k * p + i] * b[k];
+        }
+        b[i] = s / R[i * p + i];
+    }
+    for (int i = p - 1; i >= 0; i--) {
+        if (!pivot_ok[i]) {
+            b[i] = 0.0;
+            continue;
+        }
+        double s = b[i];
+        for (int k = i + 1; k < p; k++) {
+            if (pivot_ok[k]) s -= R[i * p + k] * b[k];
+        }
+        b[i] = s / R[i * p + i];
+    }
+}
+
+static inline void sm_chol_psd_inv_upper(int p, const double *R, const uint8_t *pivot_ok, double *Rinv) {
+    memset(Rinv, 0, (size_t)(p * p) * sizeof(double));
+    for (int i = p - 1; i >= 0; i--) {
+        if (!pivot_ok[i]) continue;
+        double rii_inv = 1.0 / R[i * p + i];
+        Rinv[i * p + i] = rii_inv;
+        for (int j = i + 1; j < p; j++) {
+            if (!pivot_ok[j]) continue;
+            double s = 0.0;
+            for (int k = i + 1; k <= j; k++) {
+                if (pivot_ok[k]) s += R[i * p + k] * Rinv[k * p + j];
+            }
+            Rinv[i * p + j] = -s * rii_inv;
+        }
+    }
+}
+
+/* Exact upstream sceptre compute_empirical_p_value (shared_low_level_functions.cpp:31-47):
+ * side_code: -1 = left, 0 = both, +1 = right.
+ * cnt_le = #{b : z_orig >= z_null[b]} (left tail), cnt_ge = #{b : z_orig <= z_null[b]} (right tail).
+ */
+static inline double sceptre_exact_empirical_from_counts(
+    int64_t cnt_le, int64_t cnt_ge, int B, int side_code
+) {
+    double denom = 1.0 + (double)B;
+    double p_left = (1.0 + (double)cnt_le) / denom;
+    double p_right = (1.0 + (double)cnt_ge) / denom;
+    if (side_code == -1) return p_left;
+    if (side_code == 1) return p_right;
+    double p_min = (p_left < p_right) ? p_left : p_right;
+    double p_two = 2.0 * p_min;
+    return (p_two < 1.0) ? p_two : 1.0;
+}
+
+static inline double sceptre_exact_empirical_pval(
+    const double *z_null, int B, double z_orig, int side_code
+) {
+    int64_t cnt_le = 0, cnt_ge = 0;
+    for (int b = 0; b < B; b++) {
+        double zb = z_null[b];
+        if (z_orig >= zb) cnt_le++;
+        if (z_orig <= zb) cnt_ge++;
+    }
+    return sceptre_exact_empirical_from_counts(cnt_le, cnt_ge, B, side_code);
+}
+
+/* Exact upstream sceptre fit_and_evaluate_skew_normal (shared_low_level_functions.cpp:50-177):
+ * Closed-form MoM Skew-Normal + outlier ratio check (1.5) + 19-quantile active-tail check (2.0).
+ * Sorts z_null in-place if finite. Returns SN p-value (>= 1e-250), or -1.0 if SN fit rejected.
+ */
+static double sceptre_exact_sn_eval(double z_orig, double *z_null, int B2, int side_code) {
+    if (B2 < 9 || !isfinite(z_orig)) return -1.0;
+    double n_doub = (double)B2;
+    double s1 = 0.0;
+    for (int i = 0; i < B2; i++) {
+        double v = z_null[i];
+        if (!isfinite(v)) return -1.0;
+        s1 += v;
+    }
+    double m_y = s1 / n_doub;
+    double s2 = 0.0, s3 = 0.0;
+    for (int i = 0; i < B2; i++) {
+        double d = z_null[i] - m_y;
+        double d2 = d * d;
+        s2 += d2;
+        s3 += d2 * d;
+    }
+    double var_y = s2 / n_doub;
+    if (!(var_y > 0.0) || !isfinite(var_y)) return -1.0;
+    double sd_y = sqrt(var_y);
+    double gamma1 = s3 / (n_doub * sd_y * sd_y * sd_y);
+    if (!isfinite(gamma1)) return -1.0;
+    const double MAX_GAMMA_1 = 0.995;
+    if (fabs(gamma1) > MAX_GAMMA_1) {
+        gamma1 = copysign(0.9 * MAX_GAMMA_1, gamma1);
+    }
+
+    double b_const = sqrt(2.0 / SM_PI_CONST);
+    double r = copysign(1.0, gamma1) * cbrt(2.0 * fabs(gamma1) / (4.0 - SM_PI_CONST));
+    double delta = r / (b_const * sqrt(1.0 + r * r));
+    if (!(1.0 - delta * delta > 0.0)) return -1.0;
+    double alpha = delta / sqrt(1.0 - delta * delta);
+    double mu_z = b_const * delta;
+    if (!(1.0 - mu_z * mu_z > 0.0)) return -1.0;
+    double sd_z = sqrt(1.0 - mu_z * mu_z);
+    double omega = sd_y / sd_z;
+    double xi = m_y - omega * mu_z;
+
+    if (!isfinite(xi) || !isfinite(omega) || !(omega > 0.0) || !isfinite(alpha) ||
+        !isfinite(m_y) || !isfinite(sd_y)) {
+        return -1.0;
+    }
+
+    qsort(z_null, (size_t)B2, sizeof(double), sceptre_cmp_dbl_asc);
+
+    int median_idx = (B2 - 1) / 2;
+    double median = z_null[median_idx];
+    int check_right_tail = (z_orig >= median);
+
+    /* check_for_outliers (RATIO_THRESH = 1.5) */
+    double min_z = z_null[0];
+    double max_z = z_null[B2 - 1];
+    double band = sd_y * sqrt(2.0 * log(n_doub));
+    double R_max = max_z / (m_y + band);
+    double R_min = min_z / (m_y - band);
+    if (!(R_max <= 1.5 && R_min <= 1.5)) return -1.0;
+
+    /* check_sn_tail across i = 180..198 (RATIO_THRESH = 2.0) */
+    for (int i = 180; i < 199; i++) {
+        double p_q = (double)i / 200.0;
+        int idx = (int)ceil(n_doub * p_q);
+        if (idx >= B2) idx = B2 - 1;
+        if (idx < 0) idx = 0;
+        double sn_tail_prob;
+        if (check_right_tail) {
+            sn_tail_prob = sm_skewnorm_sf(z_null[idx], xi, omega, alpha);
+        } else {
+            double q_flip = -z_null[B2 - 1 - idx];
+            sn_tail_prob = sm_skewnorm_sf(q_flip, -xi, omega, -alpha);
+        }
+        if (!(sn_tail_prob > 0.0) || ((1.0 - p_q) / sn_tail_prob) > 2.0) {
+            return -1.0;
+        }
+    }
+
+    double p_out;
+    if (side_code == 0) {
+        double tail = check_right_tail
+            ? sm_skewnorm_sf(z_orig, xi, omega, alpha)
+            : sm_skewnorm_cdf(z_orig, xi, omega, alpha);
+        p_out = 2.0 * tail;
+    } else if (side_code == 1) {
+        p_out = sm_skewnorm_sf(z_orig, xi, omega, alpha);
+    } else {
+        p_out = sm_skewnorm_cdf(z_orig, xi, omega, alpha);
+    }
+    if (!isfinite(p_out)) return -1.0;
+    if (p_out <= 1.0e-250) p_out = 1.0e-250;
+    if (p_out > 1.0) p_out = 1.0;
+    return p_out;
+}
+
+/* Orthonormalize Z on pool[0..n_p-1] (or 0..n_p-1 when pool == NULL), keeping col 0 == 1.0
+ * and Z_cols^T Z_cols = n_p * I_{p_eff}, dropping any pool-collinear covariate columns.
+ */
+static int sceptre_ortho_design(
+    int64_t n_p, int p_in, const double *Z_in, const int32_t *pool,
+    double *Z_p, double *Z_cols, double *Z_sym_cols
+) {
+    for (int64_t m = 0; m < n_p; m++) Z_cols[m] = 1.0;
+    int p_eff = 1;
+    double inv_np = 1.0 / (double)n_p;
+
+    for (int c = 1; c < p_in && p_eff < 32; c++) {
+        double *dst = Z_cols + (int64_t)p_eff * n_p;
+        if (pool != NULL) {
+            for (int64_t m = 0; m < n_p; m++) {
+                dst[m] = Z_in[(int64_t)pool[m] * p_in + c];
+            }
+        } else {
+            for (int64_t m = 0; m < n_p; m++) {
+                dst[m] = Z_in[m * p_in + c];
+            }
+        }
+        /* Two-pass Modified Gram-Schmidt for machine-precision orthogonality */
+        for (int pass = 0; pass < 2; pass++) {
+            for (int q = 0; q < p_eff; q++) {
+                const double *zq = Z_cols + (int64_t)q * n_p;
+                double dot = 0.0;
+                for (int64_t m = 0; m < n_p; m++) dot += dst[m] * zq[m];
+                double proj = dot * inv_np;
+                for (int64_t m = 0; m < n_p; m++) dst[m] -= proj * zq[m];
+            }
+        }
+        double ss = 0.0;
+        for (int64_t m = 0; m < n_p; m++) ss += dst[m] * dst[m];
+        if (ss > 1e-12 * (double)n_p && isfinite(ss)) {
+            double sc = sqrt((double)n_p / ss);
+            for (int64_t m = 0; m < n_p; m++) dst[m] *= sc;
+            p_eff++;
+        }
+    }
+
+    for (int k = 0; k < p_eff; k++) {
+        const double *zk = Z_cols + (int64_t)k * n_p;
+        for (int64_t m = 0; m < n_p; m++) {
+            Z_p[m * p_eff + k] = zk[m];
+        }
+    }
+
+    int kl = 0;
+    for (int k = 0; k < p_eff; k++) {
+        const double *zk = Z_cols + (int64_t)k * n_p;
+        for (int l = k; l < p_eff; l++, kl++) {
+            const double *zl = Z_cols + (int64_t)l * n_p;
+            double *zkl = Z_sym_cols + (int64_t)kl * n_p;
+            if (k == 0) {
+                memcpy(zkl, zl, (size_t)n_p * sizeof(double));
+            } else {
+                for (int64_t m = 0; m < n_p; m++) zkl[m] = zk[m] * zl[m];
+            }
+        }
+    }
+    return p_eff;
+}
+
+static inline void sceptre_eval_mu_from_cols(
+    int64_t n_p, int p_eff, const double *Z_cols, const double *gam, double *mu_buf
+) {
+    const double g0 = gam[0];
+    for (int64_t m = 0; m < n_p; m++) mu_buf[m] = g0;
+    for (int k = 1; k < p_eff; k++) {
+        const double gk = gam[k];
+        const double *zk = Z_cols + (int64_t)k * n_p;
+        for (int64_t m = 0; m < n_p; m++) mu_buf[m] += gk * zk[m];
+    }
+    /* Match R stats::poisson()$linkinv: pmax(exp(eta), .Machine$double.eps) */
+    for (int64_t m = 0; m < n_p; m++) {
+        if (mu_buf[m] < -36.04365338911715) mu_buf[m] = -36.04365338911715;
+        if (mu_buf[m] > 50.0) mu_buf[m] = 50.0;
+    }
+    sm_vec_exp_inplace(n_p, mu_buf);
+}
+
+/* Exact unpenalized logistic GLM matching stats::glm.fit(family = binomial(), maxit = 25, eps = 1e-8).
+ * If trt_rows == NULL, treatment cells are 0 .. n_trt - 1; otherwise trt_rows[0 .. n_trt - 1].
+ */
+static void sceptre_exact_logistic_glm(
+    int64_t n_p, int p_eff, const double *Z_p, const double *Z_cols, const double *Z_sym_cols,
+    int64_t n_trt, const int32_t *trt_rows,
+    double *pi_out, double *eta_buf, double *w_buf
+) {
+    const int p_sym = (p_eff * (p_eff + 1)) / 2;
+    double zd[32], beta[32], beta_try[32], grad[32], step[32], sym_w[32 * 33 / 2], H[32 * 32];
+    uint8_t piv[32];
+    memset(zd, 0, (size_t)p_eff * sizeof(double));
+    zd[0] = (double)n_trt;
+
+    if (trt_rows == NULL) {
+        for (int k = 1; k < p_eff; k++) {
+            const double *zk = Z_cols + (int64_t)k * n_p;
+            double s = 0.0;
+            for (int64_t m = 0; m < n_trt; m++) s += zk[m];
+            zd[k] = s;
+        }
+    } else {
+        for (int64_t j = 0; j < n_trt; j++) {
+            const double *zi = Z_p + (int64_t)trt_rows[j] * p_eff;
+            for (int k = 1; k < p_eff; k++) zd[k] += zi[k];
+        }
+    }
+
+    /* Exact stats::glm.fit iteration 1 from binomial()$initialize:
+     * mustart = 0.75 (y=1), 0.25 (y=0) -> w0 = 3/16 = 0.1875 everywhere, z0 = +-2.431945622001443
+     */
+    const double Z0_BINOM = 2.43194562200144295; /* log(3) + 4/3 */
+    double inv_np = 1.0 / (double)n_p;
+    beta[0] = Z0_BINOM * (2.0 * (double)n_trt - (double)n_p) * inv_np;
+    for (int k = 1; k < p_eff; k++) {
+        beta[k] = (2.0 * Z0_BINOM * inv_np) * zd[k];
+    }
+
+    /* Evaluate eta, pi, deviance after iteration 1 */
+    const double DEVOLD_INIT = 2.0 * ((double)n_p * log(4.0 / 3.0));
+    double devold = DEVOLD_INIT;
+    double dev = 0.0;
+
+    for (int it = 1; it <= 25; it++) {
+        if (it == 1) {
+            double b0 = beta[0];
+            for (int64_t m = 0; m < n_p; m++) eta_buf[m] = b0;
+            for (int k = 1; k < p_eff; k++) {
+                double bk = beta[k];
+                const double *zk = Z_cols + (int64_t)k * n_p;
+                for (int64_t m = 0; m < n_p; m++) eta_buf[m] += bk * zk[m];
+            }
+            double sum_softplus = 0.0;
+            for (int64_t m = 0; m < n_p; m++) {
+                double e = eta_buf[m];
+                if (e > 0.0) {
+                    double em = (e > 40.0) ? 0.0 : exp(-e);
+                    sum_softplus += e + log1p(em);
+                    double pi = 1.0 / (1.0 + em);
+                    if (pi > 1.0 - DBL_EPSILON) pi = 1.0 - DBL_EPSILON;
+                    pi_out[m] = pi;
+                } else {
+                    double ep = (e < -40.0) ? 0.0 : exp(e);
+                    sum_softplus += log1p(ep);
+                    double pi = ep / (1.0 + ep);
+                    if (pi < DBL_EPSILON) pi = DBL_EPSILON;
+                    pi_out[m] = pi;
+                }
+            }
+            double dot_zd_b = 0.0;
+            for (int k = 0; k < p_eff; k++) dot_zd_b += zd[k] * beta[k];
+            dev = 2.0 * (sum_softplus - dot_zd_b);
+            if (fabs(dev - devold) / (0.1 + fabs(dev)) < 1e-8) break;
+            devold = dev;
+            continue;
+        }
+
+        for (int64_t m = 0; m < n_p; m++) {
+            double w = pi_out[m] * (1.0 - pi_out[m]);
+            w_buf[m] = (w > DBL_EPSILON) ? w : DBL_EPSILON;
+        }
+        double sum_w = 0.0;
+        for (int64_t m = 0; m < n_p; m++) sum_w += w_buf[m];
+        sym_w[0] = sum_w;
+        for (int kl = 1; kl < p_sym; kl++) {
+            const double *zkl = Z_sym_cols + (int64_t)kl * n_p;
+            double s = 0.0;
+            for (int64_t m = 0; m < n_p; m++) s += w_buf[m] * zkl[m];
+            sym_w[kl] = s;
+        }
+        int kl = 0;
+        for (int k = 0; k < p_eff; k++) {
+            for (int l = k; l < p_eff; l++, kl++) {
+                H[k * p_eff + l] = sym_w[kl];
+                H[l * p_eff + k] = sym_w[kl];
+            }
+        }
+        double sum_pi = 0.0;
+        for (int64_t m = 0; m < n_p; m++) sum_pi += pi_out[m];
+        grad[0] = zd[0] - sum_pi;
+        for (int k = 1; k < p_eff; k++) {
+            const double *zk = Z_cols + (int64_t)k * n_p;
+            double s = 0.0;
+            for (int64_t m = 0; m < n_p; m++) s += pi_out[m] * zk[m];
+            grad[k] = zd[k] - s;
+        }
+
+        memcpy(step, grad, (size_t)p_eff * sizeof(double));
+        if (sm_chol_psd(p_eff, H, piv) == 0) break;
+        sm_chol_psd_solve(p_eff, H, piv, step);
+
+        double sc = 1.0;
+        double dev_new = dev;
+        for (int hs = 0; hs < 10; hs++) {
+            for (int k = 0; k < p_eff; k++) beta_try[k] = beta[k] + sc * step[k];
+            double b0 = beta_try[0];
+            for (int64_t m = 0; m < n_p; m++) eta_buf[m] = b0;
+            for (int k = 1; k < p_eff; k++) {
+                double bk = beta_try[k];
+                const double *zk = Z_cols + (int64_t)k * n_p;
+                for (int64_t m = 0; m < n_p; m++) eta_buf[m] += bk * zk[m];
+            }
+            double sum_softplus = 0.0;
+            for (int64_t m = 0; m < n_p; m++) {
+                double e = eta_buf[m];
+                if (e > 0.0) {
+                    double em = (e > 40.0) ? 0.0 : exp(-e);
+                    sum_softplus += e + log1p(em);
+                    double pi = 1.0 / (1.0 + em);
+                    if (pi > 1.0 - DBL_EPSILON) pi = 1.0 - DBL_EPSILON;
+                    pi_out[m] = pi;
+                } else {
+                    double ep = (e < -40.0) ? 0.0 : exp(e);
+                    sum_softplus += log1p(ep);
+                    double pi = ep / (1.0 + ep);
+                    if (pi < DBL_EPSILON) pi = DBL_EPSILON;
+                    pi_out[m] = pi;
+                }
+            }
+            double dot_zd_b = 0.0;
+            for (int k = 0; k < p_eff; k++) dot_zd_b += zd[k] * beta_try[k];
+            dev_new = 2.0 * (sum_softplus - dot_zd_b);
+            if (isfinite(dev_new) && dev_new <= dev + 1e-7 * (0.1 + fabs(dev))) break;
+            sc *= 0.5;
+        }
+        memcpy(beta, beta_try, (size_t)p_eff * sizeof(double));
+        devold = dev;
+        dev = dev_new;
+        if (fabs(dev - devold) / (0.1 + fabs(dev)) < 1e-8) break;
+    }
+}
+
+/* Exact perform_response_precomputation:
+ *   1. stats::glm.fit(family = stats::poisson(), maxit = 25, epsilon = 1e-8)
+ *   2. estimate_theta(y, mu, dfr = n_p - p_eff, limit = 50, eps = DBL_EPSILON^0.25)
+ *   3. clamp(theta, 0.01, 1000.0), keeping mu = mu_pois!
+ * Accepts two disjoint sparse nonzero segments:
+ *   seg A: ridx_a[0..nnz_a-1] (offset 0), vals_a[0..nnz_a-1]
+ *   seg B: ridx_b[0..nnz_b-1] (offset off_b), vals_b[0..nnz_b-1]
+ */
+static void sceptre_exact_poisson_and_theta(
+    int64_t n_p, int p_eff,
+    const double *Z_p, const double *Z_cols, const double *Z_sym_cols,
+    int64_t nnz_a, const int32_t *ridx_a, const int32_t *vals_a,
+    int64_t nnz_b, const int32_t *ridx_b, const int32_t *vals_b, int64_t off_b,
+    double *mu_buf, double *tmp_buf, double *theta_out
+) {
+    const int p_sym = (p_eff * (p_eff + 1)) / 2;
+    const double WZ0_ZERO = -0.33025850929940457; /* 0.1 * (log(0.1) - 1.0) */
+    double H[32 * 32], zy[32], rhs[32], gam[32], gam_try[32], grad[32], step[32], sym_m[32 * 33 / 2];
+    uint8_t piv[32];
+
+    memset(H, 0, (size_t)(p_eff * p_eff) * sizeof(double));
+    for (int k = 0; k < p_eff; k++) H[k * p_eff + k] = 0.1 * (double)n_p;
+    memset(zy, 0, (size_t)p_eff * sizeof(double));
+    memset(rhs, 0, (size_t)p_eff * sizeof(double));
+    rhs[0] = WZ0_ZERO * (double)n_p;
+
+    double c_y = 0.0;
+    double dev_init = 2.0 * (0.1 * (double)n_p); /* 2 * sum_{y=0} (0.1) */
+
+    for (int seg = 0; seg < 2; seg++) {
+        int64_t nnz_s = (seg == 0) ? nnz_a : nnz_b;
+        const int32_t *ri_s = (seg == 0) ? ridx_a : ridx_b;
+        const int32_t *va_s = (seg == 0) ? vals_a : vals_b;
+        int64_t off_s = (seg == 0) ? 0 : off_b;
+
+        for (int64_t idx = 0; idx < nnz_s; idx++) {
+            int64_t m = (int64_t)ri_s[idx] + off_s;
+            double y = (double)va_s[idx];
+            double ly = log(y);
+            double lyp = log(y + 0.1);
+            c_y += y * (ly - 1.0);
+            dev_init += 2.0 * (y * (ly - lyp)); /* note -(y - (y+0.1)) = +0.1 already in 0.1 * n_p */
+            double dwz = (y + 0.1) * lyp - 0.1 - WZ0_ZERO;
+            const double *zi = Z_p + m * p_eff;
+            for (int k = 0; k < p_eff; k++) {
+                double yz = y * zi[k];
+                zy[k] += yz;
+                rhs[k] += dwz * zi[k];
+                for (int l = k; l < p_eff; l++) {
+                    H[k * p_eff + l] += yz * zi[l];
+                }
+            }
+        }
+    }
+    for (int k = 0; k < p_eff; k++) {
+        for (int l = k + 1; l < p_eff; l++) H[l * p_eff + k] = H[k * p_eff + l];
+    }
+
+    memcpy(gam, rhs, (size_t)p_eff * sizeof(double));
+    if (sm_chol_psd(p_eff, H, piv) > 0) {
+        sm_chol_psd_solve(p_eff, H, piv, gam);
+    } else {
+        memset(gam, 0, (size_t)p_eff * sizeof(double));
+        gam[0] = log(fmax(zy[0], 1e-12) / (double)n_p);
+    }
+
+    sceptre_eval_mu_from_cols(n_p, p_eff, Z_cols, gam, mu_buf);
+    double sum_mu = 0.0;
+    for (int64_t m = 0; m < n_p; m++) sum_mu += mu_buf[m];
+    double dot_zy_g = 0.0;
+    for (int k = 0; k < p_eff; k++) dot_zy_g += zy[k] * gam[k];
+    double dev = 2.0 * (c_y - dot_zy_g + sum_mu);
+    double devold = dev_init;
+
+    /* Iterations 2..25 of stats::glm.fit(family = poisson(), epsilon = 1e-8) */
+    if (!(fabs(dev - devold) / (0.1 + fabs(dev)) < 1e-8)) {
+        for (int it = 2; it <= 25; it++) {
+            sym_m[0] = sum_mu;
+            for (int kl = 1; kl < p_sym; kl++) {
+                const double *zkl = Z_sym_cols + (int64_t)kl * n_p;
+                double s = 0.0;
+                for (int64_t m = 0; m < n_p; m++) s += mu_buf[m] * zkl[m];
+                sym_m[kl] = s;
+            }
+            int kl = 0;
+            for (int k = 0; k < p_eff; k++) {
+                grad[k] = zy[k] - sym_m[k];
+                for (int l = k; l < p_eff; l++, kl++) {
+                    H[k * p_eff + l] = sym_m[kl];
+                    H[l * p_eff + k] = sym_m[kl];
+                }
+            }
+
+            memcpy(step, grad, (size_t)p_eff * sizeof(double));
+            if (sm_chol_psd(p_eff, H, piv) == 0) break;
+            sm_chol_psd_solve(p_eff, H, piv, step);
+
+            double sc = 1.0;
+            double dev_new = dev;
+            double sum_mu_new = sum_mu;
+            for (int hs = 0; hs < 10; hs++) {
+                for (int k = 0; k < p_eff; k++) gam_try[k] = gam[k] + sc * step[k];
+                sceptre_eval_mu_from_cols(n_p, p_eff, Z_cols, gam_try, mu_buf);
+                sum_mu_new = 0.0;
+                for (int64_t m = 0; m < n_p; m++) sum_mu_new += mu_buf[m];
+                double d_zy = 0.0;
+                for (int k = 0; k < p_eff; k++) d_zy += zy[k] * gam_try[k];
+                dev_new = 2.0 * (c_y - d_zy + sum_mu_new);
+                if (isfinite(dev_new) && dev_new <= dev + 1e-7 * (0.1 + fabs(dev))) break;
+                sc *= 0.5;
+            }
+            memcpy(gam, gam_try, (size_t)p_eff * sizeof(double));
+            sum_mu = sum_mu_new;
+            devold = dev;
+            dev = dev_new;
+            if (fabs(dev - devold) / (0.1 + fabs(dev)) < 1e-8) break;
+        }
+    }
+
+    /* Exact estimate_theta (compute_nb_size_param_functions.cpp:28-91) */
+    const double TH_EPS = 0.0001220703125; /* (.Machine$double.eps)^(1/4) = 2^-13 */
+    const int TH_LIMIT = 50;
+    double pilot_denom = (double)n_p;
+    for (int seg = 0; seg < 2; seg++) {
+        int64_t nnz_s = (seg == 0) ? nnz_a : nnz_b;
+        const int32_t *ri_s = (seg == 0) ? ridx_a : ridx_b;
+        const int32_t *va_s = (seg == 0) ? vals_a : vals_b;
+        int64_t off_s = (seg == 0) ? 0 : off_b;
+        for (int64_t idx = 0; idx < nnz_s; idx++) {
+            int64_t m = (int64_t)ri_s[idx] + off_s;
+            double r = (double)va_s[idx] / mu_buf[m];
+            pilot_denom += r * (r - 2.0);
+        }
+    }
+    double t0_pilot = (double)n_p / pilot_denom;
+
+    /* 1. nb_theta_mle */
+    double t0 = t0_pilot;
+    int it = 0;
+    double del = 1.0;
+    double lut_d0[64], lut_d1[64];
+    lut_d0[0] = 0.0;
+    lut_d1[0] = 0.0;
+
+    while (++it < TH_LIMIT && fabs(del) > TH_EPS) {
+        t0 = fabs(t0);
+        if (!(t0 > 0.0) || !isfinite(t0)) {
+            t0 = NAN;
+            break;
+        }
+        for (int ml = 0; ml < 63; ml++) {
+            double inv = 1.0 / (t0 + (double)ml);
+            lut_d0[ml + 1] = lut_d0[ml] + inv;
+            lut_d1[ml + 1] = lut_d1[ml] + inv * inv;
+        }
+        double psi0_t0 = 0.0, psi1_t0 = 0.0;
+        int have_psi = 0;
+        double lt0 = log(t0);
+        double inv_t0 = 1.0 / t0;
+        double score = 0.0, info = 0.0;
+
+        if (t0 < 20.0) {
+            /* Fast vectorized vvlog path where info >> DBL_EPSILON */
+            for (int seg = 0; seg < 2; seg++) {
+                int64_t nnz_s = (seg == 0) ? nnz_a : nnz_b;
+                const int32_t *ri_s = (seg == 0) ? ridx_a : ridx_b;
+                const int32_t *va_s = (seg == 0) ? vals_a : vals_b;
+                int64_t off_s = (seg == 0) ? 0 : off_b;
+                for (int64_t idx = 0; idx < nnz_s; idx++) {
+                    int64_t m = (int64_t)ri_s[idx] + off_s;
+                    int32_t yi = va_s[idx];
+                    double y = (double)yi;
+                    if (yi > 0 && yi < 64) {
+                        score += lut_d0[yi];
+                        info += lut_d1[yi];
+                    } else if (yi >= 64) {
+                        if (!have_psi) {
+                            psi0_t0 = sm_digamma_exact(t0);
+                            psi1_t0 = sm_trigamma_exact(t0);
+                            have_psi = 1;
+                        }
+                        score += sm_digamma_exact(t0 + y) - psi0_t0;
+                        info += psi1_t0 - sm_trigamma_exact(t0 + y);
+                    }
+                    double inv_tm = 1.0 / (t0 + mu_buf[m]);
+                    score -= y * inv_tm;
+                    info -= y * inv_tm * inv_tm;
+                }
+            }
+            for (int64_t m = 0; m < n_p; m++) tmp_buf[m] = t0 + mu_buf[m];
+            sm_vec_log_inplace(n_p, tmp_buf);
+
+            double s_dense = 0.0, i_dense = 0.0;
+            for (int64_t m = 0; m < n_p; m++) {
+                double mu = mu_buf[m];
+                double inv_tm = 1.0 / (t0 + mu);
+                s_dense += lt0 + 1.0 - tmp_buf[m] - t0 * inv_tm;
+                i_dense += -inv_t0 + 2.0 * inv_tm - t0 * (inv_tm * inv_tm);
+            }
+            score += s_dense;
+            info += i_dense;
+        } else {
+            /* Exact cell-order IEEE754 evaluation matching compute_nb_size_param_functions.cpp */
+            int64_t ia = 0, ib = 0;
+            for (int64_t m = 0; m < n_p; m++) {
+                int32_t yi = 0;
+                if (ia < nnz_a && (int64_t)ridx_a[ia] == m) {
+                    yi = vals_a[ia++];
+                } else if (ib < nnz_b && ((int64_t)ridx_b[ib] + off_b) == m) {
+                    yi = vals_b[ib++];
+                }
+                double y = (double)yi;
+                double d0 = 0.0, d1 = 0.0;
+                if (yi > 0 && yi < 64) {
+                    d0 = lut_d0[yi];
+                    d1 = lut_d1[yi];
+                } else if (yi >= 64) {
+                    if (!have_psi) {
+                        psi0_t0 = sm_digamma_exact(t0);
+                        psi1_t0 = sm_trigamma_exact(t0);
+                        have_psi = 1;
+                    }
+                    d0 = sm_digamma_exact(t0 + y) - psi0_t0;
+                    d1 = psi1_t0 - sm_trigamma_exact(t0 + y);
+                }
+                double mu = mu_buf[m];
+                double tm = mu + t0;
+                score += d0 + lt0 + 1.0 - log(tm) - (y + t0) / tm;
+                info += d1 - inv_t0 + 2.0 / tm - (y + t0) / (tm * tm);
+            }
+        }
+        del = score / info;
+        t0 += del;
+    }
+
+    int mle_warn = (t0 < 0.0 || it == TH_LIMIT || !isfinite(t0));
+    double theta_est = t0;
+    if (mle_warn) {
+        /* 2. Exact fallback to nb_theta_mm */
+        double t_mm = t0_pilot;
+        int it_mm = 0;
+        double del_mm = 1.0;
+        double dfr = (double)(n_p - p_eff);
+        while (++it_mm < TH_LIMIT && fabs(del_mm) > TH_EPS) {
+            t_mm = fabs(t_mm);
+            if (!(t_mm > 0.0) || !isfinite(t_mm)) {
+                t_mm = NAN;
+                break;
+            }
+            double num = -dfr, den = 0.0;
+            for (int64_t m = 0; m < n_p; m++) {
+                double mu = mu_buf[m];
+                double inv_tm = 1.0 / (t_mm + mu);
+                double r_tm = mu * inv_tm;
+                num += t_mm * r_tm;
+                den += r_tm * r_tm;
+            }
+            for (int seg = 0; seg < 2; seg++) {
+                int64_t nnz_s = (seg == 0) ? nnz_a : nnz_b;
+                const int32_t *ri_s = (seg == 0) ? ridx_a : ridx_b;
+                const int32_t *va_s = (seg == 0) ? vals_a : vals_b;
+                int64_t off_s = (seg == 0) ? 0 : off_b;
+                for (int64_t idx = 0; idx < nnz_s; idx++) {
+                    int64_t m = (int64_t)ri_s[idx] + off_s;
+                    double mu = mu_buf[m];
+                    double y = (double)va_s[idx];
+                    double inv_tm = 1.0 / (t_mm + mu);
+                    num += t_mm * y * (y / mu - 2.0) * inv_tm;
+                    den += y * (y - 2.0 * mu) * inv_tm * inv_tm;
+                }
+            }
+            del_mm = num / den;
+            t_mm -= del_mm;
+        }
+        int mm_warn = (t_mm < 0.0 || it_mm == TH_LIMIT || !isfinite(t_mm));
+        theta_est = mm_warn ? t0_pilot : t_mm;
+    }
+
+    if (isnan(theta_est)) theta_est = 1000.0;
+    if (theta_est > 1000.0) theta_est = 1000.0;
+    if (theta_est < 0.01) theta_est = 0.01;
+    *theta_out = theta_est;
+}
+
+/* Fill B_cur rows of resample matrix P_buf[B_cur, n_p] using either WOR permutations or Bernoulli CRT */
+static void sceptre_fill_resample_rows(
+    int B_cur, int64_t n_p, int64_t n_trt, int use_crt,
+    const double *pi_hat, int32_t *perm_work, sm_rng *rng, double *P_buf
+) {
+    if (!use_crt) {
+        memset(P_buf, 0, (size_t)B_cur * (size_t)n_p * sizeof(double));
+        for (int b = 0; b < B_cur; b++) {
+            double *prow = P_buf + (int64_t)b * n_p;
+            for (int64_t j = 0; j < n_trt; j++) {
+                uint64_t rem = (uint64_t)(n_p - j);
+                int64_t pick = j + (int64_t)(sm_rng_u64(rng) % rem);
+                int32_t tmp = perm_work[j];
+                perm_work[j] = perm_work[pick];
+                perm_work[pick] = tmp;
+                prow[perm_work[j]] = 1.0;
+            }
+        }
+    } else {
+        for (int b = 0; b < B_cur; b++) {
+            double *prow = P_buf + (int64_t)b * n_p;
+            for (int64_t m = 0; m < n_p; m++) {
+                prow[m] = (sm_rng_u01_open(rng) < pi_hat[m]) ? 1.0 : 0.0;
+            }
+        }
+    }
+}
+
+static inline double sceptre_eval_z_from_proj(
+    int p_eff, const double *c_col, const double *rinv
+) {
+    double top = c_col[0];
+    double ll = c_col[1];
+    if (!(ll > 0.0)) return NAN;
+    double lr = 0.0;
+    const double *sk = c_col + 1;
+    for (int q = 0; q < p_eff; q++) {
+        double mq = 0.0;
+        for (int k = 0; k <= q; k++) mq += rinv[k * p_eff + q] * sk[k];
+        lr += mq * mq;
+    }
+    double den = ll - lr;
+    return (den > 1e-13 * ll) ? (top / sqrt(den)) : NAN;
+}
+
+/* ---------------- Slab Sparse Partitioning for Low-MOI (nt_cells) ---------------- */
+
+typedef struct {
+    int64_t Gs;
+    int P_act;
+    const int64_t *col_ptr;
+    const int32_t *row_idx;
+    const int32_t *vals;
+    const int32_t *ntc_pos_of_cell;
+    const int64_t *cell_p_ptr;
+    const int32_t *cell_p_guide;
+    const int32_t *cell_p_loc;
+    int64_t *ntc_cnt;
+    int64_t *trt_cnt; /* [P_act * Gs] */
+    const int64_t *ntc_cptr;
+    int32_t *ntc_ridx;
+    int32_t *ntc_vals;
+    const int64_t *trt_cptr;
+    int32_t *trt_ridx;
+    int32_t *trt_vals;
+} sceptre_part_ctx;
+
+static void sceptre_part_count_worker(void *vctx, int64_t g, int tid) {
+    (void)tid;
+    const sceptre_part_ctx *ctx = (const sceptre_part_ctx *)vctx;
+    const int64_t Gs = ctx->Gs;
+    const int64_t c0 = ctx->col_ptr[g];
+    const int64_t c1 = ctx->col_ptr[g + 1];
+    int64_t n_cnt = 0;
+    for (int64_t idx = c0; idx < c1; idx++) {
+        int32_t row = ctx->row_idx[idx];
+        if (ctx->ntc_pos_of_cell[row] >= 0) n_cnt++;
+        int64_t e0 = ctx->cell_p_ptr[row];
+        int64_t e1 = ctx->cell_p_ptr[row + 1];
+        for (int64_t e = e0; e < e1; e++) {
+            int lp = ctx->cell_p_guide[e];
+            ctx->trt_cnt[(int64_t)lp * Gs + g]++;
+        }
+    }
+    ctx->ntc_cnt[g] = n_cnt;
+}
+
+static void sceptre_part_scatter_worker(void *vctx, int64_t g, int tid) {
+    (void)tid;
+    const sceptre_part_ctx *ctx = (const sceptre_part_ctx *)vctx;
+    const int64_t Gs = ctx->Gs;
+    const int P_act = ctx->P_act;
+    const int64_t c0 = ctx->col_ptr[g];
+    const int64_t c1 = ctx->col_ptr[g + 1];
+    int64_t nw = ctx->ntc_cptr[g];
+
+    int64_t stack_tw[64];
+    int64_t *tw = (P_act <= 64) ? stack_tw : (int64_t *)malloc((size_t)P_act * sizeof(int64_t));
+    if (!tw) return;
+    for (int lp = 0; lp < P_act; lp++) tw[lp] = ctx->trt_cptr[(int64_t)lp * Gs + g];
+
+    for (int64_t idx = c0; idx < c1; idx++) {
+        int32_t row = ctx->row_idx[idx];
+        int32_t val = ctx->vals[idx];
+        int32_t np = ctx->ntc_pos_of_cell[row];
+        if (np >= 0) {
+            ctx->ntc_ridx[nw] = np;
+            ctx->ntc_vals[nw] = val;
+            nw++;
+        }
+        int64_t e0 = ctx->cell_p_ptr[row];
+        int64_t e1 = ctx->cell_p_ptr[row + 1];
+        for (int64_t e = e0; e < e1; e++) {
+            int lp = ctx->cell_p_guide[e];
+            int64_t pos = tw[lp]++;
+            ctx->trt_ridx[pos] = ctx->cell_p_loc[e];
+            ctx->trt_vals[pos] = val;
+        }
+    }
+    if (tw != stack_tw) free(tw);
+}
+
+/* ---------------- Shared Multi-Stage Exact Evaluation Helpers ---------------- */
+
+typedef struct {
+    int64_t oidx;
+    double z_orig;
+    double rinv[32 * 32];
+} sceptre_s2_meta;
+
+typedef struct {
+    int p_eff;
+    int B_cur;
+    int B_tot;
+    int b_off;
+    int64_t n_p;
+    int n_surv;
+    const double *P_buf;         /* [B_cur, n_p] */
+    const double *M_surv;        /* [n_surv * (p_eff + 1), n_p] */
+    const sceptre_s2_meta *meta; /* [n_surv] */
+    double *Z_s2;                /* [n_surv, B_tot] (non-NULL in Stage 2) */
+    int64_t *cnt_le;             /* [n_surv] (non-NULL in Stage 3 / chunked Stage 1) */
+    int64_t *cnt_ge;             /* [n_surv] */
+    double **tls_C;              /* [nt][B_alloc * 64 * (p_eff + 1)] */
+} sceptre_stage_chunk_ctx;
+
+static void sceptre_stage_chunk_worker(void *vctx, int64_t blk_idx, int tid) {
+    const sceptre_stage_chunk_ctx *ctx = (const sceptre_stage_chunk_ctx *)vctx;
+    const int s0 = (int)(blk_idx * 64);
+    int sb = ctx->n_surv - s0;
+    if (sb > 64) sb = 64;
+    if (sb <= 0) return;
+
+    const int p_eff = ctx->p_eff;
+    const int p1 = p_eff + 1;
+    const int ncols = sb * p1;
+    const int B_cur = ctx->B_cur;
+    double *C_buf = ctx->tls_C[tid];
+
+    cblas_dgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        B_cur, ncols, (int)ctx->n_p,
+        1.0, ctx->P_buf, (int)ctx->n_p,
+        ctx->M_surv + (int64_t)s0 * p1 * ctx->n_p, (int)ctx->n_p,
+        0.0, C_buf, ncols
+    );
+
+    for (int j = 0; j < sb; j++) {
+        int s = s0 + j;
+        const double *rinv = ctx->meta[s].rinv;
+        if (ctx->Z_s2 != NULL) {
+            double *z_dst = ctx->Z_s2 + (int64_t)s * ctx->B_tot + ctx->b_off;
+            for (int b = 0; b < B_cur; b++) {
+                const double *c_col = C_buf + (int64_t)b * ncols + j * p1;
+                z_dst[b] = sceptre_eval_z_from_proj(p_eff, c_col, rinv);
+            }
+        } else {
+            double z0 = ctx->meta[s].z_orig;
+            int64_t cle = 0, cge = 0;
+            for (int b = 0; b < B_cur; b++) {
+                const double *c_col = C_buf + (int64_t)b * ncols + j * p1;
+                double zb = sceptre_eval_z_from_proj(p_eff, c_col, rinv);
+                if (z0 >= zb) cle++;
+                if (z0 <= zb) cge++;
+            }
+            ctx->cnt_le[s] += cle;
+            ctx->cnt_ge[s] += cge;
+        }
+    }
+}
+
+typedef struct {
+    int B2;
+    int B3;
+    int side_code;
+    int n_s2;
+    const sceptre_s2_meta *meta;
+    double *Z_s2;
+    double *pval_out;
+    uint8_t *need_s3;
+} sceptre_s2_fit_ctx;
+
+static void sceptre_s2_fit_worker(void *vctx, int64_t s, int tid) {
+    (void)tid;
+    const sceptre_s2_fit_ctx *ctx = (const sceptre_s2_fit_ctx *)vctx;
+    double z_orig = ctx->meta[s].z_orig;
+    double *z_row = ctx->Z_s2 + s * (int64_t)ctx->B2;
+    double p_sn = sceptre_exact_sn_eval(z_orig, z_row, ctx->B2, ctx->side_code);
+    if (p_sn > -0.5) {
+        ctx->pval_out[ctx->meta[s].oidx] = p_sn;
+        ctx->need_s3[s] = 0;
+    } else if (ctx->B3 <= 0) {
+        ctx->pval_out[ctx->meta[s].oidx] = sceptre_exact_empirical_pval(
+            z_row, ctx->B2, z_orig, ctx->side_code
+        );
+        ctx->need_s3[s] = 0;
+    } else {
+        ctx->need_s3[s] = 1;
+    }
+}
+
+/* Execute Stage 2 (B2 fresh draws + MoM SN + tail checks) and Stage 3 (B3 fresh draws fallback)
+ * on the n_s2 Stage-1 survivors (p_stage1 <= 0.02) of a single guide.
+ */
+static int sceptre_run_stages_2_and_3(
+    int64_t n_p, int64_t n_trt, int p_eff,
+    int B2, int B3, int fit_sn, int use_crt, int side_code,
+    uint64_t seed, int32_t gid, int nt_inner,
+    int B_alloc, double *P_buf, const double *pi_hat, int32_t *perm_work,
+    double **tls_C,
+    int n_s2, double *M_s2, sceptre_s2_meta *meta_s2,
+    double *pval_out
+) {
+    if (n_s2 <= 0) return 0;
+    const int p1 = p_eff + 1;
+    uint8_t *need_s3 = (uint8_t *)malloc((size_t)n_s2 * sizeof(uint8_t));
+    if (!need_s3) return -1;
+
+    if (fit_sn && B2 > 0) {
+        double *Z_s2 = (double *)malloc((size_t)n_s2 * (size_t)B2 * sizeof(double));
+        if (!Z_s2) {
+            free(need_s3);
+            return -1;
+        }
+        sm_rng rng2;
+        sm_rng_seed(&rng2, seed ^ (0x9e3779b97f4a7c15ULL * (uint64_t)(gid + 1) + 0x517cc1b727220a95ULL));
+        for (int64_t m = 0; m < n_p; m++) perm_work[m] = (int32_t)m;
+
+        int n_blks2 = (n_s2 + 63) / 64;
+        for (int b0 = 0; b0 < B2; b0 += B_alloc) {
+            int b_cur = (b0 + B_alloc <= B2) ? B_alloc : (B2 - b0);
+            sceptre_fill_resample_rows(b_cur, n_p, n_trt, use_crt, pi_hat, perm_work, &rng2, P_buf);
+            sceptre_stage_chunk_ctx cctx = {
+                .p_eff = p_eff,
+                .B_cur = b_cur,
+                .B_tot = B2,
+                .b_off = b0,
+                .n_p = n_p,
+                .n_surv = n_s2,
+                .P_buf = P_buf,
+                .M_surv = M_s2,
+                .meta = meta_s2,
+                .Z_s2 = Z_s2,
+                .cnt_le = NULL,
+                .cnt_ge = NULL,
+                .tls_C = tls_C,
+            };
+            sm_parallel_for((int64_t)n_blks2, nt_inner, 1, sceptre_stage_chunk_worker, &cctx);
+        }
+
+        sceptre_s2_fit_ctx fctx = {
+            .B2 = B2,
+            .B3 = B3,
+            .side_code = side_code,
+            .n_s2 = n_s2,
+            .meta = meta_s2,
+            .Z_s2 = Z_s2,
+            .pval_out = pval_out,
+            .need_s3 = need_s3,
+        };
+        sm_parallel_for((int64_t)n_s2, nt_inner, 2, sceptre_s2_fit_worker, &fctx);
+        free(Z_s2);
+    } else {
+        for (int s = 0; s < n_s2; s++) need_s3[s] = 1;
+    }
+
+    if (B3 > 0) {
+        int n_s3 = 0;
+        for (int s = 0; s < n_s2; s++) {
+            if (need_s3[s]) {
+                if (n_s3 != s) {
+                    memcpy(
+                        M_s2 + (int64_t)n_s3 * p1 * n_p,
+                        M_s2 + (int64_t)s * p1 * n_p,
+                        (size_t)p1 * (size_t)n_p * sizeof(double)
+                    );
+                    meta_s2[n_s3] = meta_s2[s];
+                }
+                n_s3++;
+            }
+        }
+        if (n_s3 > 0) {
+            int64_t *cnt_le = (int64_t *)calloc((size_t)n_s3, sizeof(int64_t));
+            int64_t *cnt_ge = (int64_t *)calloc((size_t)n_s3, sizeof(int64_t));
+            if (!cnt_le || !cnt_ge) {
+                free(cnt_le);
+                free(cnt_ge);
+                free(need_s3);
+                return -1;
+            }
+            sm_rng rng3;
+            sm_rng_seed(&rng3, seed ^ (0x9e3779b97f4a7c15ULL * (uint64_t)(gid + 1) + 0x94d049bb133111ebULL));
+            for (int64_t m = 0; m < n_p; m++) perm_work[m] = (int32_t)m;
+
+            int n_blks3 = (n_s3 + 63) / 64;
+            for (int b0 = 0; b0 < B3; b0 += B_alloc) {
+                int b_cur = (b0 + B_alloc <= B3) ? B_alloc : (B3 - b0);
+                sceptre_fill_resample_rows(b_cur, n_p, n_trt, use_crt, pi_hat, perm_work, &rng3, P_buf);
+                sceptre_stage_chunk_ctx cctx = {
+                    .p_eff = p_eff,
+                    .B_cur = b_cur,
+                    .B_tot = B3,
+                    .b_off = b0,
+                    .n_p = n_p,
+                    .n_surv = n_s3,
+                    .P_buf = P_buf,
+                    .M_surv = M_s2,
+                    .meta = meta_s2,
+                    .Z_s2 = NULL,
+                    .cnt_le = cnt_le,
+                    .cnt_ge = cnt_ge,
+                    .tls_C = tls_C,
+                };
+                sm_parallel_for((int64_t)n_blks3, nt_inner, 1, sceptre_stage_chunk_worker, &cctx);
+            }
+            for (int s = 0; s < n_s3; s++) {
+                pval_out[meta_s2[s].oidx] = sceptre_exact_empirical_from_counts(
+                    cnt_le[s], cnt_ge[s], B3, side_code
+                );
+            }
+            free(cnt_le);
+            free(cnt_ge);
+        }
+    }
+
+    free(need_s3);
+    return 0;
+}
+
+/* ---------------- Kernel 1: Exact Low-MOI (control_group = "nt_cells") ---------------- */
+
+typedef struct {
+    int lp;
+    int64_t Gs;
+    int64_t n_p;
+    int64_t n_trt;
+    int64_t n_ntc;
+    int p_eff;
+    int B1;
+    int B2;
+    int B3;
+    int side_code;
+    int min_nz_trt;
+    int min_nz_ctrl;
+    int is_cis;
+    int64_t n_genes_lp;
+    const int32_t *cis_genes_lp;
+    const int64_t *cis_out_lp;
+    int64_t out_G_stride;
+    const int64_t *out_pos;
+    int32_t gid;
+    const double *Z_p;
+    const double *Z_cols;
+    const double *Z_sym_cols;
+    const int64_t *ntc_cptr;
+    const int32_t *ntc_ridx;
+    const int32_t *ntc_vals;
+    const int64_t *trt_cptr_lp;
+    const int32_t *trt_ridx;
+    const int32_t *trt_vals;
+    const double *P_1; /* [B1 + 1, n_p] */
+    double *stat_out;
+    double *pval_out;
+    double *lfc_out;
+    /* Thread-local workspaces */
+    double **tls_M;    /* [nt][64 * (p_eff + 1) * n_p] */
+    double **tls_C;    /* [nt][B_alloc * 64 * (p_eff + 1)] */
+    double **tls_mu;   /* [nt][n_p] */
+    double **tls_tmp;  /* [nt][n_p] */
+    double **tls_rinv; /* [nt][64 * p_eff * p_eff] */
+    /* Dynamic Stage-2 survivor accumulator */
+    pthread_mutex_t s2_lock;
+    int n_s2;
+    int cap_s2;
+    int alloc_err;
+    double *M_s2;
+    sceptre_s2_meta *meta_s2;
+} sceptre_ntcells_s1_ctx;
+
+static void sceptre_ntcells_s1_worker(void *vctx, int64_t blk_idx, int tid) {
+    sceptre_ntcells_s1_ctx *ctx = (sceptre_ntcells_s1_ctx *)vctx;
+    const int64_t g_start = blk_idx * 64;
+    int gb = (int)((g_start + 64 <= ctx->n_genes_lp) ? 64 : (ctx->n_genes_lp - g_start));
+    if (gb <= 0) return;
+
+    const int64_t n_p = ctx->n_p;
+    const int64_t n_trt = ctx->n_trt;
+    const int p_eff = ctx->p_eff;
+    const int p1 = p_eff + 1;
+    const int p_sym = (p_eff * (p_eff + 1)) / 2;
+    const int B1 = ctx->B1;
+
+    double *M_tid = ctx->tls_M[tid];
+    double *C_tid = ctx->tls_C[tid];
+    double *mu_buf = ctx->tls_mu[tid];
+    double *tmp_buf = ctx->tls_tmp[tid];
+    double *ok_rinv = ctx->tls_rinv[tid];
+    const int p2 = p_eff * p_eff;
+
+    int64_t ok_oidx[64];
+    int n_ok = 0;
+    double sym_w[32 * 33 / 2], H[32 * 32];
+    uint8_t piv[32];
+
+    for (int k = 0; k < gb; k++) {
+        int64_t q = g_start + k;
+        int64_t g = ctx->is_cis ? (int64_t)ctx->cis_genes_lp[q] : q;
+        int64_t oidx = ctx->is_cis
+            ? ctx->cis_out_lp[q]
+            : ((int64_t)ctx->gid * ctx->out_G_stride + ctx->out_pos[g]);
+
+        int64_t t0 = ctx->trt_cptr_lp[g];
+        int64_t t1 = ctx->trt_cptr_lp[g + 1];
+        int64_t n0 = ctx->ntc_cptr[g];
+        int64_t n1 = ctx->ntc_cptr[g + 1];
+        int64_t nnz_trt = t1 - t0;
+        int64_t nnz_ntc = n1 - n0;
+
+        if (nnz_trt < ctx->min_nz_trt || nnz_ntc < ctx->min_nz_ctrl || (nnz_trt + nnz_ntc) <= 0) {
+            ctx->stat_out[oidx] = NAN;
+            ctx->pval_out[oidx] = NAN;
+            ctx->lfc_out[oidx] = NAN;
+            continue;
+        }
+
+        double theta = 1.0;
+        sceptre_exact_poisson_and_theta(
+            n_p, p_eff, ctx->Z_p, ctx->Z_cols, ctx->Z_sym_cols,
+            nnz_trt, ctx->trt_ridx + t0, ctx->trt_vals + t0,
+            nnz_ntc, ctx->ntc_ridx + n0, ctx->ntc_vals + n0, n_trt,
+            mu_buf, tmp_buf, &theta
+        );
+
+        /* Observed log2 fold change: log2(sum_{trt} y / sum_{trt} mu) */
+        double sum_y_trt = 0.0;
+        for (int64_t idx = t0; idx < t1; idx++) sum_y_trt += (double)ctx->trt_vals[idx];
+        double sum_mu_trt = 0.0;
+        for (int64_t m = 0; m < n_trt; m++) sum_mu_trt += mu_buf[m];
+        double lfc = NAN;
+        if (sum_mu_trt > 0.0) {
+            lfc = (sum_y_trt > 0.0) ? log2(sum_y_trt / sum_mu_trt) : -INFINITY;
+        }
+        ctx->lfc_out[oidx] = lfc;
+
+        /* Compute w_m = mu_m / (1 + mu_m / theta), Zt_wZ, Rinv, and M_tid rows */
+        double inv_th = 1.0 / theta;
+        double *m_gene = M_tid + (int64_t)n_ok * p1 * n_p;
+        double *row_a = m_gene;
+        double *row_w0 = m_gene + n_p;
+
+        double sum_w = 0.0;
+        for (int64_t m = 0; m < n_p; m++) {
+            double mu = mu_buf[m];
+            double inv_den = 1.0 / (1.0 + mu * inv_th);
+            double w = mu * inv_den;
+            tmp_buf[m] = inv_den;
+            row_w0[m] = w;
+            row_a[m] = -w;
+            sum_w += w;
+        }
+        for (int64_t idx = t0; idx < t1; idx++) {
+            int64_t m = (int64_t)ctx->trt_ridx[idx];
+            row_a[m] += (double)ctx->trt_vals[idx] * tmp_buf[m];
+        }
+        for (int64_t idx = n0; idx < n1; idx++) {
+            int64_t m = (int64_t)ctx->ntc_ridx[idx] + n_trt;
+            row_a[m] += (double)ctx->ntc_vals[idx] * tmp_buf[m];
+        }
+        for (int c = 1; c < p_eff; c++) {
+            const double *zc = ctx->Z_cols + (int64_t)c * n_p;
+            double *row_wc = m_gene + (int64_t)(1 + c) * n_p;
+            for (int64_t m = 0; m < n_p; m++) row_wc[m] = row_w0[m] * zc[m];
+        }
+
+        sym_w[0] = sum_w;
+        for (int kl = 1; kl < p_sym; kl++) {
+            const double *zkl = ctx->Z_sym_cols + (int64_t)kl * n_p;
+            double s = 0.0;
+            for (int64_t m = 0; m < n_p; m++) s += row_w0[m] * zkl[m];
+            sym_w[kl] = s;
+        }
+        int kl = 0;
+        for (int c1 = 0; c1 < p_eff; c1++) {
+            for (int c2 = c1; c2 < p_eff; c2++, kl++) {
+                H[c1 * p_eff + c2] = sym_w[kl];
+                H[c2 * p_eff + c1] = sym_w[kl];
+            }
+        }
+        sm_chol_psd(p_eff, H, piv);
+        sm_chol_psd_inv_upper(p_eff, H, piv, ok_rinv + n_ok * p2);
+        ok_oidx[n_ok] = oidx;
+        n_ok++;
+    }
+
+    if (n_ok <= 0) return;
+
+    const int ncols = n_ok * p1;
+    cblas_dgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        B1 + 1, ncols, (int)n_p,
+        1.0, ctx->P_1, (int)n_p,
+        M_tid, (int)n_p,
+        0.0, C_tid, ncols
+    );
+
+    for (int j = 0; j < n_ok; j++) {
+        int64_t oidx = ok_oidx[j];
+        const double *rinv = ok_rinv + j * p2;
+        double z_orig = sceptre_eval_z_from_proj(p_eff, C_tid + j * p1, rinv);
+        ctx->stat_out[oidx] = z_orig;
+        if (!isfinite(z_orig)) {
+            ctx->pval_out[oidx] = NAN;
+            continue;
+        }
+        int64_t cle = 0, cge = 0;
+        for (int b = 1; b <= B1; b++) {
+            const double *c_col = C_tid + (int64_t)b * ncols + j * p1;
+            double zb = sceptre_eval_z_from_proj(p_eff, c_col, rinv);
+            if (z_orig >= zb) cle++;
+            if (z_orig <= zb) cge++;
+        }
+        double p1_val = sceptre_exact_empirical_from_counts(cle, cge, B1, ctx->side_code);
+        if (p1_val > 0.02 || (ctx->B2 <= 0 && ctx->B3 <= 0)) {
+            ctx->pval_out[oidx] = p1_val;
+        } else {
+            pthread_mutex_lock(&ctx->s2_lock);
+            if (!ctx->alloc_err) {
+                if (ctx->n_s2 >= ctx->cap_s2) {
+                    int new_cap = (ctx->cap_s2 < 32) ? 64 : (ctx->cap_s2 * 2);
+                    double *nm = (double *)realloc(
+                        ctx->M_s2, (size_t)new_cap * (size_t)p1 * (size_t)n_p * sizeof(double)
+                    );
+                    sceptre_s2_meta *nmeta = (sceptre_s2_meta *)realloc(
+                        ctx->meta_s2, (size_t)new_cap * sizeof(sceptre_s2_meta)
+                    );
+                    if (!nm || !nmeta) {
+                        if (nm) ctx->M_s2 = nm;
+                        if (nmeta) ctx->meta_s2 = nmeta;
+                        ctx->alloc_err = 1;
+                    } else {
+                        ctx->M_s2 = nm;
+                        ctx->meta_s2 = nmeta;
+                        ctx->cap_s2 = new_cap;
+                    }
+                }
+                if (!ctx->alloc_err) {
+                    int slot = ctx->n_s2++;
+                    memcpy(
+                        ctx->M_s2 + (int64_t)slot * p1 * n_p,
+                        M_tid + (int64_t)j * p1 * n_p,
+                        (size_t)p1 * (size_t)n_p * sizeof(double)
+                    );
+                    ctx->meta_s2[slot].oidx = oidx;
+                    ctx->meta_s2[slot].z_orig = z_orig;
+                    memcpy(ctx->meta_s2[slot].rinv, rinv, (size_t)(p_eff * p_eff) * sizeof(double));
+                }
+            }
+            pthread_mutex_unlock(&ctx->s2_lock);
+        }
+    }
+}
+
+static int sceptre_run_one_guide_ntcells(
+    int lp, int64_t Gs, int p_in,
+    int B1, int B2, int B3, int fit_sn, int use_crt, int side_code,
+    int min_nz_trt, int min_nz_ctrl, int is_cis,
+    const double *Z, const int32_t *ntc_idx, int64_t n_ntc,
+    const int64_t *d_ptr, const int32_t *d_idx,
+    const int64_t *ntc_cptr, const int32_t *ntc_ridx, const int32_t *ntc_vals,
+    const int64_t *trt_cptr, const int32_t *trt_ridx, const int32_t *trt_vals,
+    const int64_t *g_pair_ptr, const int32_t *g_pair_gene, const int64_t *g_pair_out,
+    int64_t out_G_stride, const int64_t *out_pos,
+    double *stat_out, double *pval_out, double *lfc_out,
+    uint64_t seed, int32_t gid, int nt_inner
+) {
+    int64_t n_genes_lp = is_cis ? (g_pair_ptr[lp + 1] - g_pair_ptr[lp]) : Gs;
+    if (n_genes_lp <= 0) return 0;
+    const int32_t *cis_genes_lp = is_cis ? (g_pair_gene + g_pair_ptr[lp]) : NULL;
+    const int64_t *cis_out_lp = is_cis ? (g_pair_out + g_pair_ptr[lp]) : NULL;
+
+    int64_t d0 = d_ptr[lp];
+    int64_t d1 = d_ptr[lp + 1];
+    int64_t n_trt = d1 - d0;
+    if (n_trt <= 0 || n_ntc <= 0) {
+        for (int64_t q = 0; q < n_genes_lp; q++) {
+            int64_t oidx = is_cis
+                ? cis_out_lp[q]
+                : ((int64_t)gid * out_G_stride + out_pos[q]);
+            stat_out[oidx] = NAN;
+            pval_out[oidx] = NAN;
+            lfc_out[oidx] = NAN;
+        }
+        return 0;
+    }
+
+    int64_t n_p = n_trt + n_ntc;
+    int p_max = (p_in > 32) ? 32 : p_in;
+    int p_sym_max = (p_max * (p_max + 1)) / 2;
+
+    int32_t *pool = (int32_t *)malloc((size_t)n_p * sizeof(int32_t));
+    int32_t *perm_work = (int32_t *)malloc((size_t)n_p * sizeof(int32_t));
+    double *Z_p = (double *)malloc((size_t)n_p * (size_t)p_max * sizeof(double));
+    double *Z_cols = (double *)malloc((size_t)p_max * (size_t)n_p * sizeof(double));
+    double *Z_sym_cols = (double *)malloc((size_t)p_sym_max * (size_t)n_p * sizeof(double));
+    double *pi_hat = use_crt ? (double *)malloc((size_t)n_p * sizeof(double)) : NULL;
+    if (!pool || !perm_work || !Z_p || !Z_cols || !Z_sym_cols || (use_crt && !pi_hat)) {
+        free(pool); free(perm_work); free(Z_p); free(Z_cols); free(Z_sym_cols); free(pi_hat);
+        return -1;
+    }
+
+    memcpy(pool, d_idx + d0, (size_t)n_trt * sizeof(int32_t));
+    memcpy(pool + n_trt, ntc_idx, (size_t)n_ntc * sizeof(int32_t));
+
+    int p_eff = sceptre_ortho_design(n_p, p_max, Z, pool, Z_p, Z_cols, Z_sym_cols);
+    const int p1 = p_eff + 1;
+
+    if (use_crt) {
+        double *eta_tmp = (double *)malloc((size_t)n_p * sizeof(double));
+        double *w_tmp = (double *)malloc((size_t)n_p * sizeof(double));
+        if (!eta_tmp || !w_tmp) {
+            free(eta_tmp); free(w_tmp);
+            free(pool); free(perm_work); free(Z_p); free(Z_cols); free(Z_sym_cols); free(pi_hat);
+            return -1;
+        }
+        sceptre_exact_logistic_glm(n_p, p_eff, Z_p, Z_cols, Z_sym_cols, n_trt, NULL, pi_hat, eta_tmp, w_tmp);
+        free(eta_tmp);
+        free(w_tmp);
+    }
+
+    int B_chunk_s2 = (int)(8388608LL / (n_p > 0 ? n_p : 1)); /* ~64 MB cap for Stage 2/3 chunks */
+    if (B_chunk_s2 < 64) B_chunk_s2 = 64;
+    if (B_chunk_s2 > 1024) B_chunk_s2 = 1024;
+    int B_alloc = (B1 + 1 > B_chunk_s2) ? (B1 + 1) : B_chunk_s2;
+
+    double *P_buf = (double *)malloc((size_t)B_alloc * (size_t)n_p * sizeof(double));
+    double *tls_M[32] = {0};
+    double *tls_C[32] = {0};
+    double *tls_mu[32] = {0};
+    double *tls_tmp[32] = {0};
+    double *tls_rinv[32] = {0};
+    int alloc_ok = (P_buf != NULL);
+    for (int t = 0; t < nt_inner; t++) {
+        tls_M[t] = (double *)malloc((size_t)(64 * p1) * (size_t)n_p * sizeof(double));
+        tls_C[t] = (double *)malloc((size_t)B_alloc * (size_t)(64 * p1) * sizeof(double));
+        tls_mu[t] = (double *)malloc((size_t)n_p * sizeof(double));
+        tls_tmp[t] = (double *)malloc((size_t)n_p * sizeof(double));
+        tls_rinv[t] = (double *)malloc((size_t)(64 * p_eff * p_eff) * sizeof(double));
+        if (!tls_M[t] || !tls_C[t] || !tls_mu[t] || !tls_tmp[t] || !tls_rinv[t]) alloc_ok = 0;
+    }
+    int init_cap_s2 = (int)(n_genes_lp / 20 + 32);
+    double *M_s2 = (double *)malloc((size_t)init_cap_s2 * (size_t)p1 * (size_t)n_p * sizeof(double));
+    sceptre_s2_meta *meta_s2 = (sceptre_s2_meta *)malloc((size_t)init_cap_s2 * sizeof(sceptre_s2_meta));
+    if (!M_s2 || !meta_s2) alloc_ok = 0;
+
+    if (!alloc_ok) {
+        free(P_buf); free(M_s2); free(meta_s2);
+        for (int t = 0; t < nt_inner; t++) {
+            free(tls_M[t]); free(tls_C[t]); free(tls_mu[t]); free(tls_tmp[t]); free(tls_rinv[t]);
+        }
+        free(pool); free(perm_work); free(Z_p); free(Z_cols); free(Z_sym_cols); free(pi_hat);
+        return -1;
+    }
+
+    /* Row 0 of P_buf = observed treatment indicator [1..1, 0..0]; rows 1..B1 = Stage-1 resamples */
+    for (int64_t m = 0; m < n_trt; m++) P_buf[m] = 1.0;
+    for (int64_t m = n_trt; m < n_p; m++) P_buf[m] = 0.0;
+    sm_rng rng1;
+    sm_rng_seed(&rng1, seed ^ (0x9e3779b97f4a7c15ULL * (uint64_t)(gid + 1) + 0xbf58476d1ce4e5b9ULL));
+    for (int64_t m = 0; m < n_p; m++) perm_work[m] = (int32_t)m;
+    sceptre_fill_resample_rows(B1, n_p, n_trt, use_crt, pi_hat, perm_work, &rng1, P_buf + n_p);
+
+    sceptre_ntcells_s1_ctx s1ctx = {
+        .lp = lp,
+        .Gs = Gs,
+        .n_p = n_p,
+        .n_trt = n_trt,
+        .n_ntc = n_ntc,
+        .p_eff = p_eff,
+        .B1 = B1,
+        .B2 = (fit_sn ? B2 : 0),
+        .B3 = B3,
+        .side_code = side_code,
+        .min_nz_trt = min_nz_trt,
+        .min_nz_ctrl = min_nz_ctrl,
+        .is_cis = is_cis,
+        .n_genes_lp = n_genes_lp,
+        .cis_genes_lp = cis_genes_lp,
+        .cis_out_lp = cis_out_lp,
+        .out_G_stride = out_G_stride,
+        .out_pos = out_pos,
+        .gid = gid,
+        .Z_p = Z_p,
+        .Z_cols = Z_cols,
+        .Z_sym_cols = Z_sym_cols,
+        .ntc_cptr = ntc_cptr,
+        .ntc_ridx = ntc_ridx,
+        .ntc_vals = ntc_vals,
+        .trt_cptr_lp = trt_cptr + (int64_t)lp * Gs,
+        .trt_ridx = trt_ridx,
+        .trt_vals = trt_vals,
+        .P_1 = P_buf,
+        .stat_out = stat_out,
+        .pval_out = pval_out,
+        .lfc_out = lfc_out,
+        .tls_M = tls_M,
+        .tls_C = tls_C,
+        .tls_mu = tls_mu,
+        .tls_tmp = tls_tmp,
+        .tls_rinv = tls_rinv,
+        .n_s2 = 0,
+        .cap_s2 = init_cap_s2,
+        .alloc_err = 0,
+        .M_s2 = M_s2,
+        .meta_s2 = meta_s2,
+    };
+    pthread_mutex_init(&s1ctx.s2_lock, NULL);
+
+    int64_t n_blks = (n_genes_lp + 63) / 64;
+    sm_parallel_for(n_blks, nt_inner, 1, sceptre_ntcells_s1_worker, &s1ctx);
+    pthread_mutex_destroy(&s1ctx.s2_lock);
+
+    M_s2 = s1ctx.M_s2;
+    meta_s2 = s1ctx.meta_s2;
+    int rc = s1ctx.alloc_err ? -1 : 0;
+
+    if (rc == 0 && s1ctx.n_s2 > 0) {
+        rc = sceptre_run_stages_2_and_3(
+            n_p, n_trt, p_eff, B2, B3, fit_sn, use_crt, side_code,
+            seed, gid, nt_inner, B_chunk_s2, P_buf, pi_hat, perm_work, tls_C,
+            s1ctx.n_s2, M_s2, meta_s2, pval_out
+        );
+    }
+
+    free(P_buf);
+    free(M_s2);
+    free(meta_s2);
+    for (int t = 0; t < nt_inner; t++) {
+        free(tls_M[t]); free(tls_C[t]); free(tls_mu[t]); free(tls_tmp[t]); free(tls_rinv[t]);
+    }
+    free(pool); free(perm_work); free(Z_p); free(Z_cols); free(Z_sym_cols); free(pi_hat);
+    return rc;
+}
+
+typedef struct {
+    int64_t Gs;
+    int p_in;
+    int B1, B2, B3, fit_sn, use_crt, side_code;
+    int min_nz_trt, min_nz_ctrl, is_cis;
+    const double *Z;
+    const int32_t *ntc_idx;
+    int64_t n_ntc;
+    const int64_t *d_ptr;
+    const int32_t *d_idx;
+    const int64_t *ntc_cptr;
+    const int32_t *ntc_ridx;
+    const int32_t *ntc_vals;
+    const int64_t *trt_cptr;
+    const int32_t *trt_ridx;
+    const int32_t *trt_vals;
+    const int64_t *g_pair_ptr;
+    const int32_t *g_pair_gene;
+    const int64_t *g_pair_out;
+    int64_t out_G_stride;
+    const int64_t *out_pos;
+    double *stat_out;
+    double *pval_out;
+    double *lfc_out;
+    uint64_t seed;
+    const int32_t *global_guide_ids;
+    _Atomic int err_flag;
+} sceptre_ntcells_par_guide_ctx;
+
+static void sceptre_ntcells_par_guide_worker(void *vctx, int64_t lp64, int tid) {
+    (void)tid;
+    sceptre_ntcells_par_guide_ctx *ctx = (sceptre_ntcells_par_guide_ctx *)vctx;
+    int lp = (int)lp64;
+    int rc = sceptre_run_one_guide_ntcells(
+        lp, ctx->Gs, ctx->p_in,
+        ctx->B1, ctx->B2, ctx->B3, ctx->fit_sn, ctx->use_crt, ctx->side_code,
+        ctx->min_nz_trt, ctx->min_nz_ctrl, ctx->is_cis,
+        ctx->Z, ctx->ntc_idx, ctx->n_ntc,
+        ctx->d_ptr, ctx->d_idx,
+        ctx->ntc_cptr, ctx->ntc_ridx, ctx->ntc_vals,
+        ctx->trt_cptr, ctx->trt_ridx, ctx->trt_vals,
+        ctx->g_pair_ptr, ctx->g_pair_gene, ctx->g_pair_out,
+        ctx->out_G_stride, ctx->out_pos,
+        ctx->stat_out, ctx->pval_out, ctx->lfc_out,
+        ctx->seed, ctx->global_guide_ids[lp], 1
+    );
+    if (rc != 0) atomic_store_explicit(&ctx->err_flag, 1, memory_order_relaxed);
+}
+
+static int sceptre_exact_ntcells_impl(
+    int64_t N, int64_t Gs, int P_act, int p_in,
+    int B1, int B2, int B3, int fit_sn, int use_crt, int side_code,
+    int min_nz_trt, int min_nz_ctrl, int is_cis,
+    const int64_t *col_ptr, const int32_t *row_idx, const int32_t *vals,
+    const double *Z, const int32_t *ntc_idx, int64_t n_ntc,
+    const int64_t *d_ptr, const int32_t *d_idx,
+    const int64_t *g_pair_ptr, const int32_t *g_pair_gene, const int64_t *g_pair_out,
+    int64_t out_G_stride, const int64_t *out_pos,
+    double *stat_out, double *pval_out, double *lfc_out,
+    uint64_t seed, const int32_t *global_guide_ids, int n_threads
+) {
+    if (Gs <= 0 || P_act <= 0) return 0;
+    int nt = (n_threads < 1) ? 1 : ((n_threads > 32) ? 32 : n_threads);
+
+    /* 1. Build ntc_pos_of_cell[N] and D_csr (cell -> guides + local trt position) */
+    int32_t *ntc_pos = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int64_t *cell_p_ptr = (int64_t *)calloc((size_t)(N + 1), sizeof(int64_t));
+    int64_t nnz_D = d_ptr[P_act];
+    int32_t *cell_p_guide = (int32_t *)malloc((size_t)(nnz_D > 0 ? nnz_D : 1) * sizeof(int32_t));
+    int32_t *cell_p_loc = (int32_t *)malloc((size_t)(nnz_D > 0 ? nnz_D : 1) * sizeof(int32_t));
+    if (!ntc_pos || !cell_p_ptr || !cell_p_guide || !cell_p_loc) {
+        free(ntc_pos); free(cell_p_ptr); free(cell_p_guide); free(cell_p_loc);
+        return -1;
+    }
+    for (int64_t i = 0; i < N; i++) ntc_pos[i] = -1;
+    for (int64_t j = 0; j < n_ntc; j++) ntc_pos[ntc_idx[j]] = (int32_t)j;
+
+    for (int lp = 0; lp < P_act; lp++) {
+        for (int64_t idx = d_ptr[lp]; idx < d_ptr[lp + 1]; idx++) {
+            cell_p_ptr[d_idx[idx] + 1]++;
+        }
+    }
+    for (int64_t i = 0; i < N; i++) cell_p_ptr[i + 1] += cell_p_ptr[i];
+    int64_t *cur_p = (int64_t *)malloc((size_t)N * sizeof(int64_t));
+    if (!cur_p) {
+        free(ntc_pos); free(cell_p_ptr); free(cell_p_guide); free(cell_p_loc);
+        return -1;
+    }
+    memcpy(cur_p, cell_p_ptr, (size_t)N * sizeof(int64_t));
+    for (int lp = 0; lp < P_act; lp++) {
+        int64_t d0 = d_ptr[lp];
+        int64_t d1 = d_ptr[lp + 1];
+        for (int64_t idx = d0; idx < d1; idx++) {
+            int32_t row = d_idx[idx];
+            int64_t pos = cur_p[row]++;
+            cell_p_guide[pos] = lp;
+            cell_p_loc[pos] = (int32_t)(idx - d0);
+        }
+    }
+    free(cur_p);
+
+    /* 2. Partition slab CSC into X_ntc and X_trt in 2 lock-free parallel passes */
+    int64_t *ntc_cnt = (int64_t *)calloc((size_t)Gs, sizeof(int64_t));
+    int64_t *trt_cnt = (int64_t *)calloc((size_t)((int64_t)P_act * Gs), sizeof(int64_t));
+    int64_t *ntc_cptr = (int64_t *)malloc((size_t)(Gs + 1) * sizeof(int64_t));
+    int64_t *trt_cptr = (int64_t *)malloc((size_t)((int64_t)P_act * Gs + 1) * sizeof(int64_t));
+    if (!ntc_cnt || !trt_cnt || !ntc_cptr || !trt_cptr) {
+        free(ntc_cnt); free(trt_cnt); free(ntc_cptr); free(trt_cptr);
+        free(ntc_pos); free(cell_p_ptr); free(cell_p_guide); free(cell_p_loc);
+        return -1;
+    }
+
+    sceptre_part_ctx pctx = {
+        .Gs = Gs,
+        .P_act = P_act,
+        .col_ptr = col_ptr,
+        .row_idx = row_idx,
+        .vals = vals,
+        .ntc_pos_of_cell = ntc_pos,
+        .cell_p_ptr = cell_p_ptr,
+        .cell_p_guide = cell_p_guide,
+        .cell_p_loc = cell_p_loc,
+        .ntc_cnt = ntc_cnt,
+        .trt_cnt = trt_cnt,
+        .ntc_cptr = ntc_cptr,
+        .ntc_ridx = NULL,
+        .ntc_vals = NULL,
+        .trt_cptr = trt_cptr,
+        .trt_ridx = NULL,
+        .trt_vals = NULL,
+    };
+    sm_parallel_for(Gs, nt, 8, sceptre_part_count_worker, &pctx);
+
+    ntc_cptr[0] = 0;
+    for (int64_t g = 0; g < Gs; g++) ntc_cptr[g + 1] = ntc_cptr[g] + ntc_cnt[g];
+    trt_cptr[0] = 0;
+    int64_t pg_tot = (int64_t)P_act * Gs;
+    for (int64_t k = 0; k < pg_tot; k++) trt_cptr[k + 1] = trt_cptr[k] + trt_cnt[k];
+    free(ntc_cnt);
+    free(trt_cnt);
+
+    int64_t nnz_ntc_tot = ntc_cptr[Gs];
+    int64_t nnz_trt_tot = trt_cptr[pg_tot];
+    int32_t *ntc_ridx = (int32_t *)malloc((size_t)(nnz_ntc_tot > 0 ? nnz_ntc_tot : 1) * sizeof(int32_t));
+    int32_t *ntc_vals = (int32_t *)malloc((size_t)(nnz_ntc_tot > 0 ? nnz_ntc_tot : 1) * sizeof(int32_t));
+    int32_t *trt_ridx = (int32_t *)malloc((size_t)(nnz_trt_tot > 0 ? nnz_trt_tot : 1) * sizeof(int32_t));
+    int32_t *trt_vals = (int32_t *)malloc((size_t)(nnz_trt_tot > 0 ? nnz_trt_tot : 1) * sizeof(int32_t));
+    if (!ntc_ridx || !ntc_vals || !trt_ridx || !trt_vals) {
+        free(ntc_ridx); free(ntc_vals); free(trt_ridx); free(trt_vals);
+        free(ntc_cptr); free(trt_cptr);
+        free(ntc_pos); free(cell_p_ptr); free(cell_p_guide); free(cell_p_loc);
+        return -1;
+    }
+    pctx.ntc_ridx = ntc_ridx;
+    pctx.ntc_vals = ntc_vals;
+    pctx.trt_ridx = trt_ridx;
+    pctx.trt_vals = trt_vals;
+    sm_parallel_for(Gs, nt, 8, sceptre_part_scatter_worker, &pctx);
+
+    free(ntc_pos);
+    free(cell_p_ptr);
+    free(cell_p_guide);
+    free(cell_p_loc);
+
+    /* 3. Execute exact 3-stage test across guides & genes */
+    int64_t total_pairs = is_cis ? g_pair_ptr[P_act] : ((int64_t)P_act * Gs);
+    int64_t avg_g = total_pairs / P_act;
+    int rc = 0;
+
+    if (avg_g < 64 && P_act >= nt && nt > 1) {
+        sceptre_ntcells_par_guide_ctx gctx = {
+            .Gs = Gs, .p_in = p_in,
+            .B1 = B1, .B2 = B2, .B3 = B3, .fit_sn = fit_sn, .use_crt = use_crt, .side_code = side_code,
+            .min_nz_trt = min_nz_trt, .min_nz_ctrl = min_nz_ctrl, .is_cis = is_cis,
+            .Z = Z, .ntc_idx = ntc_idx, .n_ntc = n_ntc,
+            .d_ptr = d_ptr, .d_idx = d_idx,
+            .ntc_cptr = ntc_cptr, .ntc_ridx = ntc_ridx, .ntc_vals = ntc_vals,
+            .trt_cptr = trt_cptr, .trt_ridx = trt_ridx, .trt_vals = trt_vals,
+            .g_pair_ptr = g_pair_ptr, .g_pair_gene = g_pair_gene, .g_pair_out = g_pair_out,
+            .out_G_stride = out_G_stride, .out_pos = out_pos,
+            .stat_out = stat_out, .pval_out = pval_out, .lfc_out = lfc_out,
+            .seed = seed, .global_guide_ids = global_guide_ids,
+        };
+        atomic_init(&gctx.err_flag, 0);
+        sm_parallel_for((int64_t)P_act, nt, 1, sceptre_ntcells_par_guide_worker, &gctx);
+        if (atomic_load_explicit(&gctx.err_flag, memory_order_relaxed)) rc = -1;
+    } else {
+        for (int lp = 0; lp < P_act; lp++) {
+            rc = sceptre_run_one_guide_ntcells(
+                lp, Gs, p_in,
+                B1, B2, B3, fit_sn, use_crt, side_code,
+                min_nz_trt, min_nz_ctrl, is_cis,
+                Z, ntc_idx, n_ntc, d_ptr, d_idx,
+                ntc_cptr, ntc_ridx, ntc_vals,
+                trt_cptr, trt_ridx, trt_vals,
+                g_pair_ptr, g_pair_gene, g_pair_out,
+                out_G_stride, out_pos,
+                stat_out, pval_out, lfc_out,
+                seed, global_guide_ids[lp], nt
+            );
+            if (rc != 0) break;
+        }
+    }
+
+    free(ntc_ridx); free(ntc_vals); free(trt_ridx); free(trt_vals);
+    free(ntc_cptr); free(trt_cptr);
+    return rc;
+}
+
+/* ---------------- Kernel 2: Exact High-MOI / Complement (control_group = "complement") ---------------- */
+
+typedef struct {
+    int64_t N;
+    int64_t Gs;
+    int P_act;
+    int p_eff;
+    int is_cis;
+    const int64_t *col_ptr;
+    const int32_t *row_idx;
+    const int32_t *vals;
+    const double *Z_p;
+    const double *Z_cols;
+    const double *Z_sym_cols;
+    const int64_t *d_ptr;
+    const int32_t *d_idx;
+    const int64_t *cell_p_ptr;
+    const int32_t *cell_p_guide;
+    /* Optional cis gene->guides list so we only sum mu over paired guides in cis mode */
+    const int64_t *gene_g_ptr;
+    const int32_t *gene_g_lp;
+    double *M_slab;      /* [Gs * (p_eff + 1), N] */
+    double *rinv_slab;   /* [Gs, p_eff * p_eff] */
+    uint8_t *gene_valid; /* [Gs] */
+    double *alpha_out;   /* [Gs] (optional: 1 / theta) */
+    int32_t *nnz_trt;    /* [P_act * Gs] */
+    double *sum_y_trt;   /* [P_act * Gs] */
+    double *sum_mu_trt;  /* [P_act * Gs] */
+    double **tls_mu;     /* [nt][N] */
+    double **tls_tmp;    /* [nt][N] */
+} sceptre_comp_pre_ctx;
+
+static void sceptre_comp_pre_worker(void *vctx, int64_t g, int tid) {
+    const sceptre_comp_pre_ctx *ctx = (const sceptre_comp_pre_ctx *)vctx;
+    const int64_t N = ctx->N;
+    const int64_t Gs = ctx->Gs;
+    const int p_eff = ctx->p_eff;
+    const int p1 = p_eff + 1;
+    const int p_sym = (p_eff * (p_eff + 1)) / 2;
+
+    const int64_t c0 = ctx->col_ptr[g];
+    const int64_t c1 = ctx->col_ptr[g + 1];
+    const int64_t nnz_g = c1 - c0;
+
+    if (ctx->alpha_out) ctx->alpha_out[g] = 0.0;
+    if (nnz_g <= 0) {
+        ctx->gene_valid[g] = 0;
+        memset(ctx->M_slab + g * p1 * N, 0, (size_t)p1 * (size_t)N * sizeof(double));
+        memset(ctx->rinv_slab + g * p_eff * p_eff, 0, (size_t)(p_eff * p_eff) * sizeof(double));
+        return;
+    }
+
+    double sum_y_tot = 0.0;
+    for (int64_t idx = c0; idx < c1; idx++) {
+        int32_t row = ctx->row_idx[idx];
+        int32_t yi = ctx->vals[idx];
+        double y = (double)yi;
+        sum_y_tot += y;
+        int64_t e0 = ctx->cell_p_ptr[row];
+        int64_t e1 = ctx->cell_p_ptr[row + 1];
+        for (int64_t e = e0; e < e1; e++) {
+            int lp = ctx->cell_p_guide[e];
+            ctx->nnz_trt[(int64_t)lp * Gs + g]++;
+            ctx->sum_y_trt[(int64_t)lp * Gs + g] += y;
+        }
+    }
+    if (!(sum_y_tot > 0.0)) {
+        ctx->gene_valid[g] = 0;
+        return;
+    }
+
+    double *mu_buf = ctx->tls_mu[tid];
+    double *tmp_buf = ctx->tls_tmp[tid];
+    double theta = 1.0;
+
+    sceptre_exact_poisson_and_theta(
+        N, p_eff, ctx->Z_p, ctx->Z_cols, ctx->Z_sym_cols,
+        nnz_g, ctx->row_idx + c0, ctx->vals + c0,
+        0, NULL, NULL, 0,
+        mu_buf, tmp_buf, &theta
+    );
+    if (ctx->alpha_out) ctx->alpha_out[g] = 1.0 / theta;
+
+    if (ctx->is_cis && ctx->gene_g_ptr != NULL) {
+        for (int64_t q = ctx->gene_g_ptr[g]; q < ctx->gene_g_ptr[g + 1]; q++) {
+            int lp = ctx->gene_g_lp[q];
+            double smu = 0.0;
+            for (int64_t idx = ctx->d_ptr[lp]; idx < ctx->d_ptr[lp + 1]; idx++) {
+                smu += mu_buf[ctx->d_idx[idx]];
+            }
+            ctx->sum_mu_trt[(int64_t)lp * Gs + g] = smu;
+        }
+    } else {
+        for (int lp = 0; lp < ctx->P_act; lp++) {
+            double smu = 0.0;
+            for (int64_t idx = ctx->d_ptr[lp]; idx < ctx->d_ptr[lp + 1]; idx++) {
+                smu += mu_buf[ctx->d_idx[idx]];
+            }
+            ctx->sum_mu_trt[(int64_t)lp * Gs + g] = smu;
+        }
+    }
+
+    double inv_th = 1.0 / theta;
+    double *m_gene = ctx->M_slab + g * p1 * N;
+    double *row_a = m_gene;
+    double *row_w0 = m_gene + N;
+    double sum_w = 0.0;
+
+    for (int64_t m = 0; m < N; m++) {
+        double mu = mu_buf[m];
+        double inv_den = 1.0 / (1.0 + mu * inv_th);
+        double w = mu * inv_den;
+        tmp_buf[m] = inv_den;
+        row_w0[m] = w;
+        row_a[m] = -w;
+        sum_w += w;
+    }
+    for (int64_t idx = c0; idx < c1; idx++) {
+        int32_t row = ctx->row_idx[idx];
+        row_a[row] += (double)ctx->vals[idx] * tmp_buf[row];
+    }
+    for (int c = 1; c < p_eff; c++) {
+        const double *zc = ctx->Z_cols + (int64_t)c * N;
+        double *row_wc = m_gene + (int64_t)(1 + c) * N;
+        for (int64_t m = 0; m < N; m++) row_wc[m] = row_w0[m] * zc[m];
+    }
+
+    double sym_w[32 * 33 / 2], H[32 * 32];
+    uint8_t piv[32];
+    sym_w[0] = sum_w;
+    for (int kl = 1; kl < p_sym; kl++) {
+        const double *zkl = ctx->Z_sym_cols + (int64_t)kl * N;
+        double s = 0.0;
+        for (int64_t m = 0; m < N; m++) s += row_w0[m] * zkl[m];
+        sym_w[kl] = s;
+    }
+    int kl = 0;
+    for (int c1_i = 0; c1_i < p_eff; c1_i++) {
+        for (int c2_i = c1_i; c2_i < p_eff; c2_i++, kl++) {
+            H[c1_i * p_eff + c2_i] = sym_w[kl];
+            H[c2_i * p_eff + c1_i] = sym_w[kl];
+        }
+    }
+    sm_chol_psd(p_eff, H, piv);
+    sm_chol_psd_inv_upper(p_eff, H, piv, ctx->rinv_slab + g * p_eff * p_eff);
+    ctx->gene_valid[g] = 1;
+}
+
+typedef struct {
+    int64_t N;
+    int p_eff;
+    int B_cur;
+    int is_first_chunk;
+    int n_ok;
+    const double *P_buf;
+    const double *M_src;       /* M_slab (direct) or M_compact */
+    const double *rinv_slab;
+    const int32_t *ok_genes;
+    double *z_orig_arr;
+    int64_t *cnt_le;
+    int64_t *cnt_ge;
+    double **tls_C;
+} sceptre_comp_s1_ctx;
+
+static void sceptre_comp_s1_worker(void *vctx, int64_t blk_idx, int tid) {
+    const sceptre_comp_s1_ctx *ctx = (const sceptre_comp_s1_ctx *)vctx;
+    const int j0 = (int)(blk_idx * 64);
+    int jb = ctx->n_ok - j0;
+    if (jb > 64) jb = 64;
+    if (jb <= 0) return;
+
+    const int64_t N = ctx->N;
+    const int p_eff = ctx->p_eff;
+    const int p1 = p_eff + 1;
+    const int ncols = jb * p1;
+    const int B_cur = ctx->B_cur;
+    double *C_buf = ctx->tls_C[tid];
+    const double *M_blk = ctx->M_src + (int64_t)j0 * p1 * N;
+
+    cblas_dgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        B_cur, ncols, (int)N,
+        1.0, ctx->P_buf, (int)N,
+        M_blk, (int)N,
+        0.0, C_buf, ncols
+    );
+
+    int b_start = ctx->is_first_chunk ? 1 : 0;
+    for (int j = 0; j < jb; j++) {
+        int idx_ok = j0 + j;
+        int32_t g = ctx->ok_genes[idx_ok];
+        const double *rinv = ctx->rinv_slab + (int64_t)g * p_eff * p_eff;
+        double z0;
+        if (ctx->is_first_chunk) {
+            z0 = sceptre_eval_z_from_proj(p_eff, C_buf + j * p1, rinv);
+            ctx->z_orig_arr[idx_ok] = z0;
+        } else {
+            z0 = ctx->z_orig_arr[idx_ok];
+        }
+        if (!isfinite(z0)) continue;
+        int64_t cle = 0, cge = 0;
+        for (int b = b_start; b < B_cur; b++) {
+            const double *c_col = C_buf + (int64_t)b * ncols + j * p1;
+            double zb = sceptre_eval_z_from_proj(p_eff, c_col, rinv);
+            if (z0 >= zb) cle++;
+            if (z0 <= zb) cge++;
+        }
+        ctx->cnt_le[idx_ok] += cle;
+        ctx->cnt_ge[idx_ok] += cge;
+    }
+}
+
+static int sceptre_exact_complement_impl(
+    int64_t N, int64_t Gs, int P_act, int p_in,
+    int B1, int B2, int B3, int fit_sn, int use_crt, int side_code,
+    int min_nz_trt, int min_nz_ctrl, int is_cis,
+    const int64_t *col_ptr, const int32_t *row_idx, const int32_t *vals,
+    const double *Z, const int64_t *d_ptr, const int32_t *d_idx,
+    const int64_t *g_pair_ptr, const int32_t *g_pair_gene, const int64_t *g_pair_out,
+    int64_t out_G_stride, const int64_t *out_pos,
+    double *stat_out, double *pval_out, double *lfc_out, double *alpha_out,
+    uint64_t seed, const int32_t *global_guide_ids, int n_threads
+) {
+    if (Gs <= 0 || P_act <= 0) return 0;
+    int nt = (n_threads < 1) ? 1 : ((n_threads > 32) ? 32 : n_threads);
+    int p_max = (p_in > 32) ? 32 : p_in;
+    int p_sym_max = (p_max * (p_max + 1)) / 2;
+
+    double *Z_p = (double *)malloc((size_t)N * (size_t)p_max * sizeof(double));
+    double *Z_cols = (double *)malloc((size_t)p_max * (size_t)N * sizeof(double));
+    double *Z_sym_cols = (double *)malloc((size_t)p_sym_max * (size_t)N * sizeof(double));
+    if (!Z_p || !Z_cols || !Z_sym_cols) {
+        free(Z_p); free(Z_cols); free(Z_sym_cols);
+        return -1;
+    }
+    int p_eff = sceptre_ortho_design(N, p_max, Z, NULL, Z_p, Z_cols, Z_sym_cols);
+    const int p1 = p_eff + 1;
+
+    /* Build D_csr for single-pass sparse nnz_trt / sum_y_trt accumulation */
+    int64_t *cell_p_ptr = (int64_t *)calloc((size_t)(N + 1), sizeof(int64_t));
+    int64_t nnz_D = d_ptr[P_act];
+    int32_t *cell_p_guide = (int32_t *)malloc((size_t)(nnz_D > 0 ? nnz_D : 1) * sizeof(int32_t));
+    int64_t *cur_p = (int64_t *)malloc((size_t)N * sizeof(int64_t));
+    if (!cell_p_ptr || !cell_p_guide || !cur_p) {
+        free(cell_p_ptr); free(cell_p_guide); free(cur_p);
+        free(Z_p); free(Z_cols); free(Z_sym_cols);
+        return -1;
+    }
+    for (int lp = 0; lp < P_act; lp++) {
+        for (int64_t idx = d_ptr[lp]; idx < d_ptr[lp + 1]; idx++) cell_p_ptr[d_idx[idx] + 1]++;
+    }
+    for (int64_t i = 0; i < N; i++) cell_p_ptr[i + 1] += cell_p_ptr[i];
+    memcpy(cur_p, cell_p_ptr, (size_t)N * sizeof(int64_t));
+    for (int lp = 0; lp < P_act; lp++) {
+        for (int64_t idx = d_ptr[lp]; idx < d_ptr[lp + 1]; idx++) {
+            cell_p_guide[cur_p[d_idx[idx]]++] = lp;
+        }
+    }
+    free(cur_p);
+
+    /* Optional cis gene->guides adjacency so outer precomputation only sums mu over paired guides */
+    int64_t *gene_g_ptr = NULL;
+    int32_t *gene_g_lp = NULL;
+    if (is_cis) {
+        int64_t n_sp = g_pair_ptr[P_act];
+        gene_g_ptr = (int64_t *)calloc((size_t)(Gs + 1), sizeof(int64_t));
+        gene_g_lp = (int32_t *)malloc((size_t)(n_sp > 0 ? n_sp : 1) * sizeof(int32_t));
+        int64_t *g_cur = (int64_t *)malloc((size_t)Gs * sizeof(int64_t));
+        if (!gene_g_ptr || !gene_g_lp || !g_cur) {
+            free(gene_g_ptr); free(gene_g_lp); free(g_cur);
+            free(cell_p_ptr); free(cell_p_guide);
+            free(Z_p); free(Z_cols); free(Z_sym_cols);
+            return -1;
+        }
+        for (int lp = 0; lp < P_act; lp++) {
+            for (int64_t q = g_pair_ptr[lp]; q < g_pair_ptr[lp + 1]; q++) {
+                gene_g_ptr[g_pair_gene[q] + 1]++;
+            }
+        }
+        for (int64_t g = 0; g < Gs; g++) gene_g_ptr[g + 1] += gene_g_ptr[g];
+        memcpy(g_cur, gene_g_ptr, (size_t)Gs * sizeof(int64_t));
+        for (int lp = 0; lp < P_act; lp++) {
+            for (int64_t q = g_pair_ptr[lp]; q < g_pair_ptr[lp + 1]; q++) {
+                gene_g_lp[g_cur[g_pair_gene[q]]++] = lp;
+            }
+        }
+        free(g_cur);
+    }
+
+    int64_t pg_tot = (int64_t)P_act * Gs;
+    double *M_slab = (double *)malloc((size_t)Gs * (size_t)p1 * (size_t)N * sizeof(double));
+    double *rinv_slab = (double *)malloc((size_t)Gs * (size_t)(p_eff * p_eff) * sizeof(double));
+    uint8_t *gene_valid = (uint8_t *)calloc((size_t)Gs, sizeof(uint8_t));
+    int32_t *nnz_trt = (int32_t *)calloc((size_t)pg_tot, sizeof(int32_t));
+    double *sum_y_trt = (double *)calloc((size_t)pg_tot, sizeof(double));
+    double *sum_mu_trt = (double *)calloc((size_t)pg_tot, sizeof(double));
+
+    int B_alloc = (int)(16777216LL / (N > 0 ? N : 1)); /* ~128 MB cap per resample chunk */
+    if (B_alloc < 64) B_alloc = 64;
+    if (B_alloc > 1024) B_alloc = 1024;
+    double *P_buf = (double *)malloc((size_t)B_alloc * (size_t)N * sizeof(double));
+    int32_t *perm_work = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    double *pi_hat = use_crt ? (double *)malloc((size_t)N * sizeof(double)) : NULL;
+
+    double *tls_mu[32] = {0};
+    double *tls_tmp[32] = {0};
+    double *tls_C[32] = {0};
+    int alloc_ok = (M_slab && rinv_slab && gene_valid && nnz_trt && sum_y_trt && sum_mu_trt &&
+                    P_buf && perm_work && (!use_crt || pi_hat));
+    for (int t = 0; t < nt; t++) {
+        tls_mu[t] = (double *)malloc((size_t)N * sizeof(double));
+        tls_tmp[t] = (double *)malloc((size_t)N * sizeof(double));
+        tls_C[t] = (double *)malloc((size_t)B_alloc * (size_t)(64 * p1) * sizeof(double));
+        if (!tls_mu[t] || !tls_tmp[t] || !tls_C[t]) alloc_ok = 0;
+    }
+    if (!alloc_ok) {
+        for (int t = 0; t < nt; t++) { free(tls_mu[t]); free(tls_tmp[t]); free(tls_C[t]); }
+        free(M_slab); free(rinv_slab); free(gene_valid);
+        free(nnz_trt); free(sum_y_trt); free(sum_mu_trt);
+        free(P_buf); free(perm_work); free(pi_hat);
+        free(gene_g_ptr); free(gene_g_lp);
+        free(cell_p_ptr); free(cell_p_guide);
+        free(Z_p); free(Z_cols); free(Z_sym_cols);
+        return -1;
+    }
+
+    /* 1. Outer response precomputation ONCE per gene across all N cells */
+    sceptre_comp_pre_ctx pre_ctx = {
+        .N = N, .Gs = Gs, .P_act = P_act, .p_eff = p_eff, .is_cis = is_cis,
+        .col_ptr = col_ptr, .row_idx = row_idx, .vals = vals,
+        .Z_p = Z_p, .Z_cols = Z_cols, .Z_sym_cols = Z_sym_cols,
+        .d_ptr = d_ptr, .d_idx = d_idx,
+        .cell_p_ptr = cell_p_ptr, .cell_p_guide = cell_p_guide,
+        .gene_g_ptr = gene_g_ptr, .gene_g_lp = gene_g_lp,
+        .M_slab = M_slab, .rinv_slab = rinv_slab, .gene_valid = gene_valid,
+        .alpha_out = alpha_out,
+        .nnz_trt = nnz_trt, .sum_y_trt = sum_y_trt, .sum_mu_trt = sum_mu_trt,
+        .tls_mu = tls_mu, .tls_tmp = tls_tmp,
+    };
+    sm_parallel_for(Gs, nt, 2, sceptre_comp_pre_worker, &pre_ctx);
+
+    free(gene_g_ptr); free(gene_g_lp);
+    free(cell_p_ptr); free(cell_p_guide);
+
+    /* 2. Per-guide resampling & Stage 1 / 2 / 3 evaluation */
+    int32_t *ok_genes = (int32_t *)malloc((size_t)Gs * sizeof(int32_t));
+    int64_t *ok_oidx = (int64_t *)malloc((size_t)Gs * sizeof(int64_t));
+    double *z_orig_arr = (double *)malloc((size_t)Gs * sizeof(double));
+    int64_t *cnt_le = (int64_t *)malloc((size_t)Gs * sizeof(int64_t));
+    int64_t *cnt_ge = (int64_t *)malloc((size_t)Gs * sizeof(int64_t));
+    if (!ok_genes || !ok_oidx || !z_orig_arr || !cnt_le || !cnt_ge) {
+        free(ok_genes); free(ok_oidx); free(z_orig_arr); free(cnt_le); free(cnt_ge);
+        for (int t = 0; t < nt; t++) { free(tls_mu[t]); free(tls_tmp[t]); free(tls_C[t]); }
+        free(M_slab); free(rinv_slab); free(gene_valid);
+        free(nnz_trt); free(sum_y_trt); free(sum_mu_trt);
+        free(P_buf); free(perm_work); free(pi_hat);
+        free(Z_p); free(Z_cols); free(Z_sym_cols);
+        return -1;
+    }
+
+    int rc = 0;
+    for (int lp = 0; lp < P_act; lp++) {
+        int64_t n_genes_lp = is_cis ? (g_pair_ptr[lp + 1] - g_pair_ptr[lp]) : Gs;
+        if (n_genes_lp <= 0) continue;
+        const int32_t *cis_g = is_cis ? (g_pair_gene + g_pair_ptr[lp]) : NULL;
+        const int64_t *cis_o = is_cis ? (g_pair_out + g_pair_ptr[lp]) : NULL;
+
+        int64_t d0 = d_ptr[lp];
+        int64_t d1 = d_ptr[lp + 1];
+        int64_t n_trt = d1 - d0;
+        int64_t n_ctrl = N - n_trt;
+
+        int32_t gid = global_guide_ids[lp];
+        int n_ok = 0;
+        int all_direct = (!is_cis && n_genes_lp == Gs);
+        for (int64_t q = 0; q < n_genes_lp; q++) {
+            int32_t g = is_cis ? cis_g[q] : (int32_t)q;
+            int64_t oidx = is_cis ? cis_o[q] : ((int64_t)gid * out_G_stride + out_pos[g]);
+            int64_t nnz_g = col_ptr[g + 1] - col_ptr[g];
+            int32_t nzt = nnz_trt[(int64_t)lp * Gs + g];
+            int64_t nzc = nnz_g - (int64_t)nzt;
+
+            if (n_trt <= 0 || n_ctrl <= 0 || !gene_valid[g] ||
+                nzt < min_nz_trt || nzc < min_nz_ctrl) {
+                stat_out[oidx] = NAN;
+                pval_out[oidx] = NAN;
+                lfc_out[oidx] = NAN;
+                all_direct = 0;
+                continue;
+            }
+            double sy = sum_y_trt[(int64_t)lp * Gs + g];
+            double smu = sum_mu_trt[(int64_t)lp * Gs + g];
+            lfc_out[oidx] = (smu > 0.0) ? ((sy > 0.0) ? log2(sy / smu) : -INFINITY) : NAN;
+            ok_genes[n_ok] = g;
+            ok_oidx[n_ok] = oidx;
+            n_ok++;
+        }
+        if (n_ok <= 0) continue;
+
+        if (use_crt) {
+            sceptre_exact_logistic_glm(
+                N, p_eff, Z_p, Z_cols, Z_sym_cols, n_trt, d_idx + d0,
+                pi_hat, tls_mu[0], tls_tmp[0]
+            );
+        }
+
+        double *M_compact = NULL;
+        const double *M_src = M_slab;
+        if (!all_direct) {
+            M_compact = (double *)malloc((size_t)n_ok * (size_t)p1 * (size_t)N * sizeof(double));
+            if (!M_compact) { rc = -1; break; }
+            for (int j = 0; j < n_ok; j++) {
+                memcpy(
+                    M_compact + (int64_t)j * p1 * N,
+                    M_slab + (int64_t)ok_genes[j] * p1 * N,
+                    (size_t)p1 * (size_t)N * sizeof(double)
+                );
+            }
+            M_src = M_compact;
+        }
+
+        memset(cnt_le, 0, (size_t)n_ok * sizeof(int64_t));
+        memset(cnt_ge, 0, (size_t)n_ok * sizeof(int64_t));
+
+        sm_rng rng1;
+        sm_rng_seed(&rng1, seed ^ (0x9e3779b97f4a7c15ULL * (uint64_t)(gid + 1) + 0xbf58476d1ce4e5b9ULL));
+        for (int64_t m = 0; m < N; m++) perm_work[m] = (int32_t)m;
+
+        int total_s1 = B1 + 1;
+        int n_blks1 = (n_ok + 63) / 64;
+        for (int b0 = 0; b0 < total_s1; b0 += B_alloc) {
+            int b_cur = (b0 + B_alloc <= total_s1) ? B_alloc : (total_s1 - b0);
+            if (b0 == 0) {
+                memset(P_buf, 0, (size_t)N * sizeof(double));
+                for (int64_t idx = d0; idx < d1; idx++) P_buf[d_idx[idx]] = 1.0;
+                if (b_cur > 1) {
+                    sceptre_fill_resample_rows(b_cur - 1, N, n_trt, use_crt, pi_hat, perm_work, &rng1, P_buf + N);
+                }
+            } else {
+                sceptre_fill_resample_rows(b_cur, N, n_trt, use_crt, pi_hat, perm_work, &rng1, P_buf);
+            }
+            sceptre_comp_s1_ctx s1c = {
+                .N = N, .p_eff = p_eff, .B_cur = b_cur, .is_first_chunk = (b0 == 0),
+                .n_ok = n_ok,
+                .P_buf = P_buf, .M_src = M_src, .rinv_slab = rinv_slab,
+                .ok_genes = ok_genes, .z_orig_arr = z_orig_arr,
+                .cnt_le = cnt_le, .cnt_ge = cnt_ge, .tls_C = tls_C,
+            };
+            sm_parallel_for((int64_t)n_blks1, nt, 1, sceptre_comp_s1_worker, &s1c);
+        }
+        free(M_compact);
+
+        /* Identify Stage-2 survivors (p_stage1 <= 0.02) */
+        int n_s2 = 0;
+        int eff_B2 = fit_sn ? B2 : 0;
+        for (int j = 0; j < n_ok; j++) {
+            int64_t oidx = ok_oidx[j];
+            double z0 = z_orig_arr[j];
+            stat_out[oidx] = z0;
+            if (!isfinite(z0)) {
+                pval_out[oidx] = NAN;
+                continue;
+            }
+            double p1_val = sceptre_exact_empirical_from_counts(cnt_le[j], cnt_ge[j], B1, side_code);
+            if (p1_val > 0.02 || (eff_B2 <= 0 && B3 <= 0)) {
+                pval_out[oidx] = p1_val;
+            } else {
+                n_s2++;
+            }
+        }
+
+        if (n_s2 > 0) {
+            double *M_s2 = (double *)malloc((size_t)n_s2 * (size_t)p1 * (size_t)N * sizeof(double));
+            sceptre_s2_meta *meta_s2 = (sceptre_s2_meta *)malloc((size_t)n_s2 * sizeof(sceptre_s2_meta));
+            if (!M_s2 || !meta_s2) {
+                free(M_s2); free(meta_s2);
+                rc = -1;
+                break;
+            }
+            int s = 0;
+            for (int j = 0; j < n_ok; j++) {
+                double z0 = z_orig_arr[j];
+                if (!isfinite(z0)) continue;
+                double p1_val = sceptre_exact_empirical_from_counts(cnt_le[j], cnt_ge[j], B1, side_code);
+                if (p1_val <= 0.02) {
+                    int32_t g = ok_genes[j];
+                    memcpy(
+                        M_s2 + (int64_t)s * p1 * N,
+                        M_slab + (int64_t)g * p1 * N,
+                        (size_t)p1 * (size_t)N * sizeof(double)
+                    );
+                    meta_s2[s].oidx = ok_oidx[j];
+                    meta_s2[s].z_orig = z0;
+                    memcpy(
+                        meta_s2[s].rinv,
+                        rinv_slab + (int64_t)g * p_eff * p_eff,
+                        (size_t)(p_eff * p_eff) * sizeof(double)
+                    );
+                    s++;
+                }
+            }
+            rc = sceptre_run_stages_2_and_3(
+                N, n_trt, p_eff, B2, B3, fit_sn, use_crt, side_code,
+                seed, gid, nt, B_alloc, P_buf, pi_hat, perm_work, tls_C,
+                n_s2, M_s2, meta_s2, pval_out
+            );
+            free(M_s2);
+            free(meta_s2);
+            if (rc != 0) break;
+        }
+    }
+
+    free(ok_genes); free(ok_oidx); free(z_orig_arr); free(cnt_le); free(cnt_ge);
+    for (int t = 0; t < nt; t++) { free(tls_mu[t]); free(tls_tmp[t]); free(tls_C[t]); }
+    free(M_slab); free(rinv_slab); free(gene_valid);
+    free(nnz_trt); free(sum_y_trt); free(sum_mu_trt);
+    free(P_buf); free(perm_work); free(pi_hat);
+    free(Z_p); free(Z_cols); free(Z_sym_cols);
+    return rc;
 }
 
 /* =========================================================================================
@@ -3088,7 +5400,7 @@ static int scvi_posterior_de_impl(
         }
         for (int g = 0; g < G; g++) lo_r[g] -= max_lo;
     }
-#ifdef SM_HAS_CBLAS
+#if defined(__APPLE__)
     {
         int n_mg = M_tot * G;
         vvexpf(logits, logits, &n_mg);
@@ -3513,6 +5825,113 @@ static PyObject *py_sceptre_crt_eval(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+static PyObject *py_sceptre_exact_ntcells(PyObject *self, PyObject *args) {
+    (void)self;
+    long long N, Gs, n_ntc, out_G_stride;
+    int P_act, p_in, B1, B2, B3, fit_sn, use_crt, side_code, min_nz_trt, min_nz_ctrl, is_cis, n_threads;
+    unsigned long long col_ptr_u, row_idx_u, vals_u, Z_u, ntc_idx_u, d_ptr_u, d_idx_u;
+    unsigned long long gp_ptr_u, gp_gene_u, gp_out_u, out_pos_u;
+    unsigned long long stat_u, pval_u, lfc_u, seed_u, gid_u;
+
+    if (!PyArg_ParseTuple(
+        args, "LLiiiiiiiiiiiKKKKKLKKKKKLKKKKKKi",
+        &N, &Gs, &P_act, &p_in, &B1, &B2, &B3, &fit_sn, &use_crt, &side_code,
+        &min_nz_trt, &min_nz_ctrl, &is_cis,
+        &col_ptr_u, &row_idx_u, &vals_u, &Z_u, &ntc_idx_u, &n_ntc,
+        &d_ptr_u, &d_idx_u,
+        &gp_ptr_u, &gp_gene_u, &gp_out_u,
+        &out_G_stride, &out_pos_u,
+        &stat_u, &pval_u, &lfc_u,
+        &seed_u, &gid_u, &n_threads
+    )) {
+        return NULL;
+    }
+
+    int rc = 0;
+    Py_BEGIN_ALLOW_THREADS
+    rc = sceptre_exact_ntcells_impl(
+        (int64_t)N, (int64_t)Gs, P_act, p_in,
+        B1, B2, B3, fit_sn, use_crt, side_code,
+        min_nz_trt, min_nz_ctrl, is_cis,
+        (const int64_t *)(uintptr_t)col_ptr_u,
+        (const int32_t *)(uintptr_t)row_idx_u,
+        (const int32_t *)(uintptr_t)vals_u,
+        (const double *)(uintptr_t)Z_u,
+        (const int32_t *)(uintptr_t)ntc_idx_u,
+        (int64_t)n_ntc,
+        (const int64_t *)(uintptr_t)d_ptr_u,
+        (const int32_t *)(uintptr_t)d_idx_u,
+        is_cis ? (const int64_t *)(uintptr_t)gp_ptr_u : NULL,
+        is_cis ? (const int32_t *)(uintptr_t)gp_gene_u : NULL,
+        is_cis ? (const int64_t *)(uintptr_t)gp_out_u : NULL,
+        (int64_t)out_G_stride,
+        !is_cis ? (const int64_t *)(uintptr_t)out_pos_u : NULL,
+        (double *)(uintptr_t)stat_u,
+        (double *)(uintptr_t)pval_u,
+        (double *)(uintptr_t)lfc_u,
+        (uint64_t)seed_u,
+        (const int32_t *)(uintptr_t)gid_u,
+        n_threads
+    );
+    Py_END_ALLOW_THREADS
+
+    if (rc != 0) return PyErr_NoMemory();
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_sceptre_exact_complement(PyObject *self, PyObject *args) {
+    (void)self;
+    long long N, Gs, out_G_stride;
+    int P_act, p_in, B1, B2, B3, fit_sn, use_crt, side_code, min_nz_trt, min_nz_ctrl, is_cis, n_threads;
+    unsigned long long col_ptr_u, row_idx_u, vals_u, Z_u, d_ptr_u, d_idx_u;
+    unsigned long long gp_ptr_u, gp_gene_u, gp_out_u, out_pos_u;
+    unsigned long long stat_u, pval_u, lfc_u, alpha_u, seed_u, gid_u;
+
+    if (!PyArg_ParseTuple(
+        args, "LLiiiiiiiiiiiKKKKKKKKKLKKKKKKKi",
+        &N, &Gs, &P_act, &p_in, &B1, &B2, &B3, &fit_sn, &use_crt, &side_code,
+        &min_nz_trt, &min_nz_ctrl, &is_cis,
+        &col_ptr_u, &row_idx_u, &vals_u, &Z_u,
+        &d_ptr_u, &d_idx_u,
+        &gp_ptr_u, &gp_gene_u, &gp_out_u,
+        &out_G_stride, &out_pos_u,
+        &stat_u, &pval_u, &lfc_u, &alpha_u,
+        &seed_u, &gid_u, &n_threads
+    )) {
+        return NULL;
+    }
+
+    int rc = 0;
+    Py_BEGIN_ALLOW_THREADS
+    rc = sceptre_exact_complement_impl(
+        (int64_t)N, (int64_t)Gs, P_act, p_in,
+        B1, B2, B3, fit_sn, use_crt, side_code,
+        min_nz_trt, min_nz_ctrl, is_cis,
+        (const int64_t *)(uintptr_t)col_ptr_u,
+        (const int32_t *)(uintptr_t)row_idx_u,
+        (const int32_t *)(uintptr_t)vals_u,
+        (const double *)(uintptr_t)Z_u,
+        (const int64_t *)(uintptr_t)d_ptr_u,
+        (const int32_t *)(uintptr_t)d_idx_u,
+        is_cis ? (const int64_t *)(uintptr_t)gp_ptr_u : NULL,
+        is_cis ? (const int32_t *)(uintptr_t)gp_gene_u : NULL,
+        is_cis ? (const int64_t *)(uintptr_t)gp_out_u : NULL,
+        (int64_t)out_G_stride,
+        !is_cis ? (const int64_t *)(uintptr_t)out_pos_u : NULL,
+        (double *)(uintptr_t)stat_u,
+        (double *)(uintptr_t)pval_u,
+        (double *)(uintptr_t)lfc_u,
+        alpha_u ? (double *)(uintptr_t)alpha_u : NULL,
+        (uint64_t)seed_u,
+        (const int32_t *)(uintptr_t)gid_u,
+        n_threads
+    );
+    Py_END_ALLOW_THREADS
+
+    if (rc != 0) return PyErr_NoMemory();
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_milode_edger_qlf(PyObject *self, PyObject *args) {
     (void)self;
     long long M, G;
@@ -3731,6 +6150,8 @@ static PyMethodDef c_perturb_nhood_methods[] = {
     {"sceptre_pack_crt", py_sceptre_pack_crt, METH_VARARGS, "Logistic propensity + 64-bit bitmask CRT draws"},
     {"rapid_pack_perms", py_rapid_pack_perms, METH_VARARGS, "Covariate-stratified 64-bit bitmask permutation draws"},
     {"sceptre_crt_eval", py_sceptre_crt_eval, METH_VARARGS, "Bitmask CRT score test + 3-param Skew-Normal tail"},
+    {"sceptre_exact_ntcells", py_sceptre_exact_ntcells, METH_VARARGS, "Exact SCEPTRE v0.99.1 Low-MOI nt_cells 3-stage test"},
+    {"sceptre_exact_complement", py_sceptre_exact_complement, METH_VARARGS, "Exact SCEPTRE v0.99.1 complement 3-stage test"},
     {"milode_edger_qlf", py_milode_edger_qlf, METH_VARARGS, "Batched multi-neighborhood edgeR QLF solver"},
     {"kompot_mahalanobis_woodbury", py_kompot_mahalanobis_woodbury, METH_VARARGS, "Batched Woodbury GP Mahalanobis"},
     {"scvi_param_count", py_scvi_param_count, METH_VARARGS, "Return flat parameter count for CountVAE"},

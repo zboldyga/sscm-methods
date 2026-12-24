@@ -21,10 +21,13 @@ import scipy.linalg
 import scipy.sparse as sp
 import scipy.special
 import sscm
-from sscm.linalg import _tile_grouped_col_slabs
 
 from .._core.build_ext import load_or_build_c_module
 from .._input import DEResult, PreparedMatrix, bh_adjust, prepare_matrix
+
+
+def _col_slab_pairs(X_in: sscm.SSCMMatrix, *, b_max: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    return [(cols, cols) for cols in X_in.column_slabs(max_cols=b_max)]
 
 _NTC_TOKENS = frozenset({
     "ntc",
@@ -211,13 +214,25 @@ def _encode_covariate_df(df: pd.DataFrame) -> np.ndarray:
     return np.hstack(parts)
 
 
-def _build_perturb_covariates(pm: PreparedMatrix, covariates: Any) -> np.ndarray:
+def _build_perturb_covariates(
+    pm: PreparedMatrix, covariates: Any, *, exact_log: bool = False
+) -> np.ndarray:
     """Build full-rank standardized covariate matrix `Z[N, p]` (`col 0 = 1.0`)."""
     N = pm.n_obs
-    cols: list[np.ndarray] = [
-        np.log1p(np.maximum(pm.lib_sizes, 0.0)),
-        np.log1p(np.maximum(pm.cell_nnz.astype(np.float64), 0.0)),
-    ]
+    if exact_log:
+        c_lib = (
+            np.log1p(np.maximum(pm.lib_sizes, 0.0))
+            if np.any(pm.lib_sizes <= 0.0)
+            else np.log(pm.lib_sizes)
+        )
+        nnz_f = pm.cell_nnz.astype(np.float64)
+        c_nnz = np.log1p(np.maximum(nnz_f, 0.0)) if np.any(pm.cell_nnz <= 0) else np.log(nnz_f)
+        cols: list[np.ndarray] = [c_lib, c_nnz]
+    else:
+        cols = [
+            np.log1p(np.maximum(pm.lib_sizes, 0.0)),
+            np.log1p(np.maximum(pm.cell_nnz.astype(np.float64), 0.0)),
+        ]
 
     if covariates is not None:
         if isinstance(covariates, str):
@@ -374,7 +389,7 @@ def _fit_stage1_nb_and_basis(
     Z_fit = np.ascontiguousarray(Z[fit_rows], dtype=np.float64) if fit_rows is not None else Z
     N_fit = int(len(fit_rows)) if fit_rows is not None else N
 
-    slabs_raw = _tile_grouped_col_slabs(X_mat, b_max=2048)
+    slabs_raw = _col_slab_pairs(X_mat, b_max=2048)
     csc_slabs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
     for out_pos, col_sel in slabs_raw:
@@ -510,11 +525,19 @@ def sceptre_crt(
     moi: str = "high",
     n_resamples: int = 499,
     fit_skew_normal: bool = True,
+    approx: bool = False,
+    b2_resamples: int | None = None,
+    b3_resamples: int | None = None,
+    resampling_mechanism: str = "default",
+    control_group: str = "default",
+    side: str = "both",
+    min_nonzero_trt: int = 1,
+    min_nonzero_ctrl: int = 1,
     layer: str | None = None,
     seed: int = 42,
     n_threads: int = 8,
 ) -> DEResult:
-    """Run Barry et al. (2021, 2024) `SCEPTRE` (`v0.10+`) conditional randomization Perturb-seq DE.
+    """Run Barry et al. (2021, 2024) `SCEPTRE` (`v0.99.1`) conditional randomization Perturb-seq DE.
 
     Parameters
     ----------
@@ -525,18 +548,41 @@ def sceptre_crt(
         `ndarray`) or 1D cell-level guide assignment vector / `obs` column name.
     covariates
         Optional technical covariates (`DataFrame`, `ndarray`, or `obs` column name(s)) appended to
-        `[1, log1p(lib_size), log1p(cell_nnz)]`.
+        `[1, log(response_n_umis), log(response_n_nonzero)]` (using `log1p` only when zeros are present).
     pairs
         `"trans"` (all `P * G` pairs) or `"cis"` (tests `cis_pairs` using SSCM `want_mask` tile skipping).
     cis_pairs
         Sequence of `(guide, gene)` pairs, `dict[guide, list[gene]]`, or `DataFrame` when `pairs="cis"`.
     moi
-        `"high"` (logistic propensity Bernoulli CRT across all cells) or `"low"` (propensity-stratified
-        permutation strictly on `{perturbed U NTC}` pools without contamination from other guides).
+        `"high"` (default control group `"complement"`, resampling `"crt"`) or `"low"` (default control
+        group `"nt_cells"` strictly on `{perturbed U NTC}` pools, resampling `"permutations"`).
     n_resamples
-        Number of synthetic conditional resamples `B` per guide (`default = 499`).
+        Stage-1 resamples `B1` (`default = 499`) when `approx=False`, or total single-stage resamples `B`
+        when `approx=True`.
     fit_skew_normal
-        Fit 3-parameter Skew-Normal tail via MoM + C11 penalized MLE Newton (`default = True`).
+        Fit 3-parameter Skew-Normal tail (`default = True`).
+    approx
+        If `False` (`default`), runs exact upstream `sceptre` (`v0.99.1`) multi-stage algorithm
+        (unpenalized Poisson IRLS + exact Fisher-scoring `estimate_theta`, exact per-pair full score
+        denominator without rank-16 SVD, 3-stage `B1/B2/B3` resampling, closed-form MoM Skew-Normal with
+        outlier & 19-quantile active-tail check). If `True`, runs the fast rank-16 smooth weight SVD +
+        1-step Fisher projection + single-stage `B=n_resamples` approximation.
+    b2_resamples
+        Stage-2 fresh resamples for Skew-Normal curve fitting when `approx=False` (`default = 4999` when
+        `fit_skew_normal=True`, `0` otherwise).
+    b3_resamples
+        Stage-3 fresh fallback resamples when `approx=False` (`default = 24999` for `"permutations"` and
+        `0` for `"crt"`, matching upstream `sceptre`).
+    resampling_mechanism
+        `"default"` (`"permutations"` for `moi="low"`, `"crt"` for `moi="high"`), `"permutations"`, or `"crt"`.
+    control_group
+        `"default"` (`"nt_cells"` for `moi="low"` when NTCs exist, `"complement"` for `moi="high"`),
+        `"nt_cells"`, or `"complement"`.
+    side
+        Test sidedness: `"both"` (`default`), `"left"`, or `"right"`.
+    min_nonzero_trt, min_nonzero_ctrl
+        Pairwise QC thresholds (`default = 1`) matching `n_nonzero_trt_thresh` and `n_nonzero_cntrl_thresh`
+        when `approx=False`; pairs failing QC receive `NaN` and are excluded from BH multiplicity count.
     """
     t0 = time.perf_counter()
     if moi not in ("high", "low"):
@@ -545,6 +591,23 @@ def sceptre_crt(
         raise ValueError(f"pairs must be 'trans' or 'cis', got {pairs!r}")
     if n_resamples < 9:
         raise ValueError(f"n_resamples must be >= 9, got {n_resamples}")
+    if side not in ("both", "left", "right"):
+        raise ValueError(f"side must be 'both', 'left', or 'right', got {side!r}")
+    if resampling_mechanism not in ("default", "permutations", "crt"):
+        raise ValueError(
+            f"resampling_mechanism must be 'default', 'permutations', or 'crt', got {resampling_mechanism!r}"
+        )
+    if control_group not in ("default", "nt_cells", "complement"):
+        raise ValueError(f"control_group must be 'default', 'nt_cells', or 'complement', got {control_group!r}")
+    if min_nonzero_trt < 0 or min_nonzero_ctrl < 0:
+        raise ValueError("min_nonzero_trt and min_nonzero_ctrl must be >= 0")
+
+    side_code = 0 if side == "both" else (-1 if side == "left" else 1)
+    eff_mech = (
+        ("permutations" if moi == "low" else "crt")
+        if resampling_mechanism == "default"
+        else resampling_mechanism
+    )
 
     prev_nt = sscm.get_num_threads()
     sscm.set_num_threads(max(1, int(n_threads)))
@@ -557,14 +620,348 @@ def sceptre_crt(
             empty_df = pd.DataFrame(columns=["guide", "gene", "log2fc", "stat", "pval", "padj", "n_perturbed"])
             return DEResult(method="sceptre_crt", table=empty_df, runtime_s=time.perf_counter() - t0)
 
-        Z = _build_perturb_covariates(pm, covariates)
+        ntc_contig = np.ascontiguousarray(ntc_idx, dtype=np.int32)
+        C = _get_c_mod()
+        is_cis_mode = (pairs == "cis") or (cis_pairs is not None)
+
+        if not approx:
+            if control_group == "default":
+                eff_ctrl = "nt_cells" if (moi == "low" and len(ntc_contig) > 0) else "complement"
+            elif control_group == "nt_cells" and len(ntc_contig) == 0:
+                eff_ctrl = "complement"
+            else:
+                eff_ctrl = control_group
+
+            B1 = int(n_resamples)
+            if not fit_skew_normal:
+                B2 = 0
+            else:
+                B2 = 4999 if b2_resamples is None else int(b2_resamples)
+                if B2 < 0 or (0 < B2 < 9):
+                    raise ValueError(f"b2_resamples must be 0 or >= 9, got {B2}")
+            B3 = (24999 if eff_mech == "permutations" else 0) if b3_resamples is None else int(b3_resamples)
+            if B3 < 0:
+                raise ValueError(f"b3_resamples must be >= 0, got {B3}")
+
+            Z = _build_perturb_covariates(pm, covariates, exact_log=True)
+            p = Z.shape[1]
+            fit_sn_int = 1 if (fit_skew_normal and B2 >= 9) else 0
+            use_crt_int = 1 if eff_mech == "crt" else 0
+            mnz_trt = int(min_nonzero_trt)
+            mnz_ctrl = int(min_nonzero_ctrl)
+
+            if eff_ctrl == "nt_cells":
+                slab_bmax = 2048
+            else:
+                slab_bmax = max(64, min(2048, int(33_554_432 // max(N * (p + 1), 1))))
+
+            if is_cis_mode:
+                if cis_pairs is None:
+                    raise ValueError("cis_pairs must be provided when pairs='cis'")
+                orig_pair_g, orig_pair_v = _normalize_cis_pairs(cis_pairs, guide_names, pm.var_names)
+                if len(orig_pair_g) == 0:
+                    empty_df = pd.DataFrame(
+                        columns=["guide", "gene", "log2fc", "stat", "pval", "padj", "n_perturbed"]
+                    )
+                    return DEResult(method="sceptre_crt", table=empty_df, runtime_s=time.perf_counter() - t0)
+
+                uniq_gv, inv_pairs = np.unique(
+                    np.column_stack([orig_pair_g.astype(np.int64), orig_pair_v.astype(np.int64)]),
+                    axis=0,
+                    return_inverse=True,
+                )
+                pair_g_idx = uniq_gv[:, 0].astype(np.int32)
+                pair_v_idx = uniq_gv[:, 1].astype(np.int64)
+                n_pairs = len(pair_g_idx)
+
+                uniq_genes, pair_v_local = np.unique(pair_v_idx, return_inverse=True)
+                uniq_guides, pair_g_compact = np.unique(pair_g_idx, return_inverse=True)
+                X_cis = pm.X_raw[:, uniq_genes]
+                G_cis = len(uniq_genes)
+                P_act = len(uniq_guides)
+                D_act = D_csc[:, uniq_guides].tocsc()
+                d_ptr = np.ascontiguousarray(D_act.indptr, dtype=np.int64)
+                d_idx = np.ascontiguousarray(D_act.indices, dtype=np.int32)
+                gid_arr = np.ascontiguousarray(uniq_guides, dtype=np.int32)
+
+                stat_u = np.full(n_pairs, np.nan, dtype=np.float64)
+                pval_u = np.full(n_pairs, np.nan, dtype=np.float64)
+                lfc_u = np.full(n_pairs, np.nan, dtype=np.float64)
+
+                slabs_raw = _col_slab_pairs(X_cis, b_max=slab_bmax)
+                for out_pos, col_sel in slabs_raw:
+                    sub_X = (
+                        X_cis
+                        if (len(col_sel) == G_cis and np.array_equal(col_sel, np.arange(G_cis)))
+                        else X_cis[:, col_sel]
+                    )
+                    csc = sub_X.tocsc()
+                    csc.sort_indices()
+                    Gs = len(out_pos)
+                    slab_map = np.full(G_cis, -1, dtype=np.int32)
+                    slab_map[out_pos] = np.arange(Gs, dtype=np.int32)
+                    sl_v = slab_map[pair_v_local]
+                    ok_s = sl_v >= 0
+                    if not np.any(ok_s):
+                        continue
+
+                    g_ok = pair_g_compact[ok_s].astype(np.int32)
+                    v_ok = sl_v[ok_s].astype(np.int32)
+                    o_ok = np.flatnonzero(ok_s).astype(np.int64)
+                    ord_gv = np.lexsort((v_ok, g_ok))
+                    g_sorted = g_ok[ord_gv]
+                    gp_gene = np.ascontiguousarray(v_ok[ord_gv], dtype=np.int32)
+                    gp_out = np.ascontiguousarray(o_ok[ord_gv], dtype=np.int64)
+                    gp_ptr = np.ascontiguousarray(
+                        np.searchsorted(g_sorted, np.arange(P_act + 1, dtype=np.int32)), dtype=np.int64
+                    )
+
+                    col_ptr = np.ascontiguousarray(csc.indptr, dtype=np.int64)
+                    row_idx = np.ascontiguousarray(csc.indices, dtype=np.int32)
+                    vals = np.ascontiguousarray(csc.data, dtype=np.int32)
+
+                    if eff_ctrl == "nt_cells":
+                        C.sceptre_exact_ntcells(
+                            N,
+                            Gs,
+                            P_act,
+                            p,
+                            B1,
+                            B2,
+                            B3,
+                            fit_sn_int,
+                            use_crt_int,
+                            side_code,
+                            mnz_trt,
+                            mnz_ctrl,
+                            1,
+                            col_ptr.ctypes.data,
+                            row_idx.ctypes.data,
+                            vals.ctypes.data,
+                            Z.ctypes.data,
+                            ntc_contig.ctypes.data,
+                            len(ntc_contig),
+                            d_ptr.ctypes.data,
+                            d_idx.ctypes.data,
+                            gp_ptr.ctypes.data,
+                            gp_gene.ctypes.data,
+                            gp_out.ctypes.data,
+                            0,
+                            0,
+                            stat_u.ctypes.data,
+                            pval_u.ctypes.data,
+                            lfc_u.ctypes.data,
+                            int(seed),
+                            gid_arr.ctypes.data,
+                            int(n_threads),
+                        )
+                    else:
+                        C.sceptre_exact_complement(
+                            N,
+                            Gs,
+                            P_act,
+                            p,
+                            B1,
+                            B2,
+                            B3,
+                            fit_sn_int,
+                            use_crt_int,
+                            side_code,
+                            mnz_trt,
+                            mnz_ctrl,
+                            1,
+                            col_ptr.ctypes.data,
+                            row_idx.ctypes.data,
+                            vals.ctypes.data,
+                            Z.ctypes.data,
+                            d_ptr.ctypes.data,
+                            d_idx.ctypes.data,
+                            gp_ptr.ctypes.data,
+                            gp_gene.ctypes.data,
+                            gp_out.ctypes.data,
+                            0,
+                            0,
+                            stat_u.ctypes.data,
+                            pval_u.ctypes.data,
+                            lfc_u.ctypes.data,
+                            0,
+                            int(seed),
+                            gid_arr.ctypes.data,
+                            int(n_threads),
+                        )
+
+                stat_out = stat_u[inv_pairs]
+                pval_out = pval_u[inv_pairs]
+                lfc_out = lfc_u[inv_pairs]
+                n_pert_all = np.diff(D_csc.indptr).astype(np.int64)
+                padj_out = bh_adjust(pval_out)
+                df = pd.DataFrame({
+                    "guide": guide_names[orig_pair_g],
+                    "gene": pm.var_names[orig_pair_v],
+                    "log2fc": lfc_out,
+                    "stat": stat_out,
+                    "pval": pval_out,
+                    "padj": padj_out,
+                    "n_perturbed": n_pert_all[orig_pair_g],
+                })
+                return DEResult(
+                    method="sceptre_crt",
+                    table=df,
+                    runtime_s=time.perf_counter() - t0,
+                    extra={
+                        "pairs": "cis",
+                        "moi": moi,
+                        "approx": False,
+                        "resampling_mechanism": eff_mech,
+                        "control_group": eff_ctrl,
+                        "side": side,
+                        "n_resamples": B1,
+                        "b2_resamples": B2,
+                        "b3_resamples": B3,
+                        "n_cis_genes_decoded": G_cis,
+                        "n_total_genes": G_all,
+                    },
+                )
+
+            # Exact Genome-Wide TRANS screen across all P x G_all pairs
+            d_ptr = np.ascontiguousarray(D_csc.indptr, dtype=np.int64)
+            d_idx = np.ascontiguousarray(D_csc.indices, dtype=np.int32)
+            gid_arr = np.ascontiguousarray(np.arange(P, dtype=np.int32), dtype=np.int32)
+
+            stat_2d = np.full((P, G_all), np.nan, dtype=np.float64)
+            pval_2d = np.full((P, G_all), np.nan, dtype=np.float64)
+            lfc_2d = np.full((P, G_all), np.nan, dtype=np.float64)
+            alpha_nb = np.zeros(G_all, dtype=np.float64) if eff_ctrl == "complement" else None
+
+            slabs_raw = _col_slab_pairs(pm.X_raw, b_max=slab_bmax)
+            for out_pos, col_sel in slabs_raw:
+                sub_X = (
+                    pm.X_raw
+                    if (len(col_sel) == G_all and np.array_equal(col_sel, np.arange(G_all)))
+                    else pm.X_raw[:, col_sel]
+                )
+                csc = sub_X.tocsc()
+                csc.sort_indices()
+                Gs = len(out_pos)
+                out_pos_c = np.ascontiguousarray(out_pos, dtype=np.int64)
+                col_ptr = np.ascontiguousarray(csc.indptr, dtype=np.int64)
+                row_idx = np.ascontiguousarray(csc.indices, dtype=np.int32)
+                vals = np.ascontiguousarray(csc.data, dtype=np.int32)
+
+                if eff_ctrl == "nt_cells":
+                    C.sceptre_exact_ntcells(
+                        N,
+                        Gs,
+                        P,
+                        p,
+                        B1,
+                        B2,
+                        B3,
+                        fit_sn_int,
+                        use_crt_int,
+                        side_code,
+                        mnz_trt,
+                        mnz_ctrl,
+                        0,
+                        col_ptr.ctypes.data,
+                        row_idx.ctypes.data,
+                        vals.ctypes.data,
+                        Z.ctypes.data,
+                        ntc_contig.ctypes.data,
+                        len(ntc_contig),
+                        d_ptr.ctypes.data,
+                        d_idx.ctypes.data,
+                        0,
+                        0,
+                        0,
+                        G_all,
+                        out_pos_c.ctypes.data,
+                        stat_2d.ctypes.data,
+                        pval_2d.ctypes.data,
+                        lfc_2d.ctypes.data,
+                        int(seed),
+                        gid_arr.ctypes.data,
+                        int(n_threads),
+                    )
+                else:
+                    alp_s = np.zeros(Gs, dtype=np.float64)
+                    C.sceptre_exact_complement(
+                        N,
+                        Gs,
+                        P,
+                        p,
+                        B1,
+                        B2,
+                        B3,
+                        fit_sn_int,
+                        use_crt_int,
+                        side_code,
+                        mnz_trt,
+                        mnz_ctrl,
+                        0,
+                        col_ptr.ctypes.data,
+                        row_idx.ctypes.data,
+                        vals.ctypes.data,
+                        Z.ctypes.data,
+                        d_ptr.ctypes.data,
+                        d_idx.ctypes.data,
+                        0,
+                        0,
+                        0,
+                        G_all,
+                        out_pos_c.ctypes.data,
+                        stat_2d.ctypes.data,
+                        pval_2d.ctypes.data,
+                        lfc_2d.ctypes.data,
+                        alp_s.ctypes.data,
+                        int(seed),
+                        gid_arr.ctypes.data,
+                        int(n_threads),
+                    )
+                    if alpha_nb is not None:
+                        alpha_nb[out_pos] = alp_s
+
+            n_pert_all = np.diff(D_csc.indptr).astype(np.int64)
+            flat_pval = pval_2d.ravel()
+            padj_flat = bh_adjust(flat_pval)
+            df = pd.DataFrame({
+                "guide": np.repeat(guide_names, G_all),
+                "gene": np.tile(pm.var_names, P),
+                "log2fc": lfc_2d.ravel(),
+                "stat": stat_2d.ravel(),
+                "pval": flat_pval,
+                "padj": padj_flat,
+                "n_perturbed": np.repeat(n_pert_all, G_all),
+            })
+            return DEResult(
+                method="sceptre_crt",
+                table=df,
+                runtime_s=time.perf_counter() - t0,
+                extra={
+                    "pairs": "trans",
+                    "moi": moi,
+                    "approx": False,
+                    "resampling_mechanism": eff_mech,
+                    "control_group": eff_ctrl,
+                    "side": side,
+                    "n_resamples": B1,
+                    "b2_resamples": B2,
+                    "b3_resamples": B3,
+                    "n_guides": P,
+                    "n_genes": G_all,
+                    "alpha_nb": alpha_nb,
+                    "ntc_pool_cells": int(len(ntc_contig)) if eff_ctrl == "nt_cells" else 0,
+                },
+            )
+
+        # Fast Approximate Mode (`approx=True`): Rank-16 smooth weight SVD + 1-step Fisher + single-stage B
+        Z = _build_perturb_covariates(pm, covariates, exact_log=False)
         p = Z.shape[1]
         p_sym = (p * (p + 1)) // 2
         B = int(n_resamples)
         W = (B + 1 + 63) // 64
         low_moi_flag = 1 if moi == "low" else 0
-        fit_sn_flag = 1 if fit_skew_normal else 0
-        ntc_contig = np.ascontiguousarray(ntc_idx, dtype=np.int32)
+        fit_sn_flag = (1 if fit_skew_normal else 0) | ((side_code + 2) << 2)
         use_low_pool = (low_moi_flag == 1) and (len(ntc_contig) >= 1)
         low_moi_eval = 1 if use_low_pool else 0
         fit_rows_stage1 = ntc_contig if (low_moi_flag == 1 and len(ntc_contig) >= max(p + 1, 3)) else None
@@ -575,9 +972,6 @@ def sceptre_crt(
         else:
             is_ntc_u8 = None
             is_ntc_ptr = 0
-        C = _get_c_mod()
-
-        is_cis_mode = (pairs == "cis") or (cis_pairs is not None)
         if is_cis_mode:
             if cis_pairs is None:
                 raise ValueError("cis_pairs must be provided when pairs='cis'")
@@ -757,6 +1151,7 @@ def sceptre_crt(
                 extra={
                     "pairs": "cis",
                     "moi": moi,
+                    "approx": True,
                     "n_resamples": B,
                     "n_cis_genes_decoded": G_cis,
                     "n_total_genes": G_all,
@@ -936,6 +1331,7 @@ def sceptre_crt(
             extra={
                 "pairs": "trans",
                 "moi": moi,
+                "approx": True,
                 "n_resamples": B,
                 "n_guides": P,
                 "n_genes": G_all,

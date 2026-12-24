@@ -20,7 +20,7 @@ import scipy.linalg
 import scipy.sparse as sp
 import sscm
 from sscm._lib import M
-from sscm.linalg import _svd_flip, _tile_grouped_col_slabs
+from sscm.linalg import _svd_flip
 
 from .._core.build_ext import load_or_build_c_module
 from .._input import PanelResult, PreparedMatrix, prepare_matrix
@@ -181,7 +181,7 @@ def _build_col_slabs(
     else:
         b_max = max(1, min(int(slab_cols), _MAX_SLAB_COLS, G))
 
-    specs = _tile_grouped_col_slabs(X, b_max)
+    specs = [(cols, cols) for cols in X.column_slabs(max_cols=b_max)]
     if X.has_offset:
         covered = np.zeros(G, dtype=bool)
         for out_pos, _ in specs:

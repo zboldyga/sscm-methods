@@ -29,7 +29,7 @@ from sscm_methods.markers.combinatorial import (
     pack_bool_bitmasks_u64,
     xlmhg_exact_pval,
 )
-from sscm_methods.markers.post_clustering import _clipper_qvalues, _spectral_cluster_k, choir_clustering, cluster_de
+from sscm_methods.markers.post_clustering import _clipper_qvalues, choir_clustering, cluster_de
 from sscm_methods.markers.spatial_probes import spapros_probes
 
 
@@ -501,10 +501,12 @@ def test_cluster_de_controls_fdr_on_homogeneous_nb_where_naive_wilcoxon_fails() 
     x_null = sscm.SSCMMatrix(sp.csr_matrix(counts))
     pm = prepare_matrix(x_null)
 
+    from sscm_methods import wilcoxon as _sscm_wilcoxon
+
     # Naive post-clustering k-means + Wilcoxon double-dipping baseline
     pca_res = sscm.linalg.pca(pm.X_norm, n_components=20, random_state=42)
     naive_labels = KMeans(n_clusters=2, n_init=10, random_state=42).fit_predict(pca_res.X_pca).astype(np.int32)
-    z_naive = np.abs(pm.X_norm.wilcoxon(naive_labels, 2)[0])
+    z_naive = np.abs(_sscm_wilcoxon(pm.X_norm, naive_labels, 2)[0])
     p_naive = scipy.special.erfc(z_naive / np.sqrt(2.0))
     padj_naive = bh_adjust(p_naive)
     n_naive_extreme = int(np.sum(p_naive < 1e-10))

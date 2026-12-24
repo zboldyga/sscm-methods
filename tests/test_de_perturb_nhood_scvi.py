@@ -185,15 +185,41 @@ def test_sceptre_low_moi_with_ntc_labels():
 def test_sceptre_empirical_vs_skew_normal_tail_resolution(confounded_perturb_dataset):
     X, D_csc, cov_df = confounded_perturb_dataset
     pairs_list = [("guide_1", "gene_0"), ("guide_0", "gene_5")]
+    # Default exact mode (approx=False): two-sided empirical floor on B1=199 (B3=0 in CRT) is 2 / (B1 + 1) = 0.01
     r_emp = sceptre_crt(
         X, D_csc, covariates=cov_df, pairs="cis", cis_pairs=pairs_list, fit_skew_normal=False, n_resamples=199, seed=9
     )
     r_sn = sceptre_crt(
         X, D_csc, covariates=cov_df, pairs="cis", cis_pairs=pairs_list, fit_skew_normal=True, n_resamples=199, seed=9
     )
-    # Empirical CRT p-value is lower-bounded by 1 / (B + 1) = 0.005, while Skew-Normal resolves far below 1e-6!
-    assert abs(r_emp.table.loc[0, "pval"] - (1.0 / 200.0)) < 1e-12
+    assert abs(r_emp.table.loc[0, "pval"] - (2.0 / 200.0)) < 1e-12
     assert r_sn.table.loc[0, "pval"] < 1e-6
+
+    # Fast approximate mode (approx=True): two-sided |z| empirical floor is 1 / (B + 1) = 0.005
+    r_emp_ap = sceptre_crt(
+        X,
+        D_csc,
+        covariates=cov_df,
+        pairs="cis",
+        cis_pairs=pairs_list,
+        fit_skew_normal=False,
+        approx=True,
+        n_resamples=199,
+        seed=9,
+    )
+    r_sn_ap = sceptre_crt(
+        X,
+        D_csc,
+        covariates=cov_df,
+        pairs="cis",
+        cis_pairs=pairs_list,
+        fit_skew_normal=True,
+        approx=True,
+        n_resamples=199,
+        seed=9,
+    )
+    assert abs(r_emp_ap.table.loc[0, "pval"] - (1.0 / 200.0)) < 1e-12
+    assert r_sn_ap.table.loc[0, "pval"] < 1e-6
 
 
 def test_rapid_glm_screen_confounded_calibration_and_wald_mode(confounded_perturb_dataset):
@@ -524,7 +550,7 @@ def test_scvi_countvae_c11_finite_difference_gradients_and_high_counts():
     X_v = _nb_sscm_from_mu(mu_v, theta=6.0, rng=rng)
     assert int(X_v.toarray().max()) >= 500
 
-    ip_raw, idx_raw, dat_raw = X_v._tocsr_raw(indptr_i64=True)
+    ip_raw, idx_raw, dat_raw = X_v._tocsr_raw(indptr_int64=True)
     indptr = np.ascontiguousarray(ip_raw, dtype=np.int64)
     indices = np.ascontiguousarray(idx_raw, dtype=np.int32)
     vals = np.ascontiguousarray(dat_raw, dtype=np.int32)
@@ -645,10 +671,19 @@ def test_sceptre_low_moi_uncontaminated_by_10_knockdown_guides_and_high_counts()
 
     g_act = res.table[res.table["guide"] == "guide_act_2x"].set_index("gene")
     g_kd = res.table[res.table["guide"] == "guide_kd_4x"].set_index("gene")
-    assert abs(float(g_act.loc["gene_1", "log2fc"]) - 1.0) < 0.22
-    assert abs(float(g_kd.loc["gene_2", "log2fc"]) - (-2.0)) < 0.22
+    # Exact upstream sceptre fits null Poisson mu_0 on I_p = trt (110) U NTC (360), so expected fold-change
+    # ratio y_trt / mu_0 is 2.0 / (1 + 110/470) = 1.621 (+0.697) and 0.25 / (1 - 0.75*110/470) = 0.303 (-1.723)
+    expected_act_exact = float(np.log2(2.0 / (1.0 + 110.0 / 470.0)))
+    expected_kd_exact = float(np.log2(0.25 / (1.0 - 0.75 * 110.0 / 470.0)))
+    assert abs(float(g_act.loc["gene_1", "log2fc"]) - expected_act_exact) < 0.15
+    assert abs(float(g_kd.loc["gene_2", "log2fc"]) - expected_kd_exact) < 0.15
     assert float(g_act.loc["gene_1", "padj"]) < 1e-6
     assert float(g_kd.loc["gene_2", "padj"]) < 1e-6
+
+    # Fast approx=True fits baseline NB on NTCs only, yielding de-pooled +1.0 and -2.0 log2fc
+    res_ap = sceptre_crt(X, labels, moi="low", approx=True, n_resamples=399, seed=42)
+    assert abs(float(res_ap.table[res_ap.table["guide"] == "guide_act_2x"].set_index("gene").loc["gene_1", "log2fc"]) - 1.0) < 0.22
+    assert abs(float(res_ap.table[res_ap.table["guide"] == "guide_kd_4x"].set_index("gene").loc["gene_2", "log2fc"]) - (-2.0)) < 0.22
 
 
 def test_sceptre_degenerate_skew_normal_fallback_and_empirical_floor():
@@ -668,15 +703,32 @@ def test_sceptre_degenerate_skew_normal_fallback_and_empirical_floor():
     D[10:30, 1] = 1
 
     B = 199
-    res_sn = sceptre_crt(X, sp.csc_matrix(D), moi="high", n_resamples=B, fit_skew_normal=True, seed=42)
+    # 1. Exact default (approx=False): (guide_1, gene_0) has nnz_trt=0 -> NaN via pairwise QC, while
+    #    1-cell spike (guide_0, gene_0) has empty CRT draws -> rejects SN fit and falls back to empirical!
+    res_sn = sceptre_crt(
+        X, sp.csc_matrix(D), moi="high", n_resamples=B, b2_resamples=B, fit_skew_normal=True, seed=42
+    )
     res_emp = sceptre_crt(X, sp.csc_matrix(D), moi="high", n_resamples=B, fit_skew_normal=False, seed=42)
+    g1_g0 = res_sn.table[(res_sn.table["guide"] == "guide_1") & (res_sn.table["gene"] == "gene_0")]
+    assert np.isnan(float(g1_g0["pval"].iloc[0])) and np.isnan(float(g1_g0["padj"].iloc[0]))
+    fin_sn = res_sn.table["pval"].dropna()
+    fin_emp = res_emp.table["pval"].dropna()
+    expected_fin = int((counts[0, :] > 0).sum() + (counts[10:30, :] > 0).any(axis=0).sum())
+    assert len(fin_sn) == expected_fin and np.all((fin_sn > 0.0) & (fin_sn <= 1.0))
+    assert np.all(fin_emp >= 2.0 / float(B + 1) - 1e-15)
+    # Spike (guide_0, gene_0) rejects Skew-Normal in Stage 2 and falls back to Stage-2 empirical p-value >= 2/(B+1)
+    assert float(res_sn.table.loc[0, "pval"]) >= 2.0 / float(B + 1) - 1e-15
 
-    assert np.all(res_sn.table["pval"] > 0.0) and np.all(res_sn.table["pval"] <= 1.0)
-    assert np.all(res_emp.table["pval"] >= 1.0 / float(B + 1) - 1e-15)
-    # Degenerate spike on (guide_0, gene_0) must reject Skew-Normal extrapolation and match empirical 1/(B+1)
-    p_sn_spike = float(res_sn.table.loc[0, "pval"])
-    p_emp_spike = float(res_emp.table.loc[0, "pval"])
-    assert abs(p_sn_spike - p_emp_spike) < 1e-12
+    # 2. Fast approx=True: all pairs finite, degenerate spike rejects SN and matches 1/(B+1)
+    res_sn_ap = sceptre_crt(
+        X, sp.csc_matrix(D), moi="high", approx=True, n_resamples=B, fit_skew_normal=True, seed=42
+    )
+    res_emp_ap = sceptre_crt(
+        X, sp.csc_matrix(D), moi="high", approx=True, n_resamples=B, fit_skew_normal=False, seed=42
+    )
+    assert np.all(res_sn_ap.table["pval"] > 0.0) and np.all(res_sn_ap.table["pval"] <= 1.0)
+    assert np.all(res_emp_ap.table["pval"] >= 1.0 / float(B + 1) - 1e-15)
+    assert abs(float(res_sn_ap.table.loc[0, "pval"]) - float(res_emp_ap.table.loc[0, "pval"])) < 1e-12
 
 
 def test_rapid_glm_screen_matches_statsmodels_nb_and_edge_cases():
@@ -687,7 +739,7 @@ def test_rapid_glm_screen_matches_statsmodels_nb_and_edge_cases():
     from sscm_methods.de.perturb import _build_perturb_covariates, _prepare_count_matrix
 
     rng = np.random.default_rng(1234)
-    N, G = 360, 12
+    N = 360
     batch = rng.integers(0, 2, size=N)
     depth = np.exp(rng.normal(0.0, 0.35, size=N) + 0.35 * batch)
     base = np.array([3.0, 4.5, 220.0, 480.0, 0.0, 2.0, 2.8, 3.5, 95.0, 160.0, 2.2, 5.0])
@@ -848,15 +900,16 @@ def test_all_methods_log2fc_sign_consistency():
     r_ko = kompot_de(X, cond_int, latent=z_shared, sample_ids=samp, n_landmarks=32, seed=42).table.set_index("gene")
     r_sv = scvi_de(X, cond_int, n_epochs=28, n_mc_samples=300, seed=42).table.set_index("gene")
 
-    for name, lfc_up, lfc_dn in [
-        ("sceptre_crt", r_sc.loc["gene_0", "log2fc"], r_sc.loc["gene_4", "log2fc"]),
-        ("rapid_glm_screen", r_rg.loc["gene_0", "log2fc"], r_rg.loc["gene_4", "log2fc"]),
-        ("milode", r_mi.loc["gene_0", "peak_log2fc"], r_mi.loc["gene_4", "peak_log2fc"]),
-        ("kompot_de", r_ko.loc["gene_0", "log2fc"], r_ko.loc["gene_4", "log2fc"]),
-        ("scvi_de", r_sv.loc["gene_0", "log2fc"], r_sv.loc["gene_4", "log2fc"]),
+    for name, lfc_up, lfc_dn, thresh in [
+        # In 50/50 split, exact sceptre pools trt U NTC in null mu_0: log2(45 / 30) = +0.585, log2(5 / 10) = -1.0
+        ("sceptre_crt", r_sc.loc["gene_0", "log2fc"], r_sc.loc["gene_4", "log2fc"], 0.40),
+        ("rapid_glm_screen", r_rg.loc["gene_0", "log2fc"], r_rg.loc["gene_4", "log2fc"], 0.80),
+        ("milode", r_mi.loc["gene_0", "peak_log2fc"], r_mi.loc["gene_4", "peak_log2fc"], 0.80),
+        ("kompot_de", r_ko.loc["gene_0", "log2fc"], r_ko.loc["gene_4", "log2fc"], 0.80),
+        ("scvi_de", r_sv.loc["gene_0", "log2fc"], r_sv.loc["gene_4", "log2fc"], 0.80),
     ]:
-        assert float(lfc_up) > 0.8, f"{name} expected positive log2fc on gene_0, got {lfc_up}"
-        assert float(lfc_dn) < -0.8, f"{name} expected negative log2fc on gene_4, got {lfc_dn}"
+        assert float(lfc_up) > thresh, f"{name} expected positive log2fc on gene_0, got {lfc_up}"
+        assert float(lfc_dn) < -thresh, f"{name} expected negative log2fc on gene_4, got {lfc_dn}"
 
 
 def test_sscm_sliced_transposed_lazy_views_want_mask_and_thread_determinism():
@@ -868,7 +921,7 @@ def test_sscm_sliced_transposed_lazy_views_want_mask_and_thread_determinism():
     N_full, G_full = 360, 220
     csr_full = sp.random(N_full, G_full, density=0.20, format="csr", random_state=rng)
     csr_full.data = rng.integers(1, 110, size=csr_full.nnz, dtype=np.int32)
-    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32, max_tile_cols=32)
+    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32)
 
     row_idx = np.array([i for i in range(N_full) if (i % 3 != 1)], dtype=np.int64)[::-1]
     col_idx = np.array([3, 190, 45, 205, 12, 140, 88, 215, 7, 101, 64, 177, 29, 199, 51, 95], dtype=np.int64)
@@ -935,3 +988,106 @@ def test_sscm_sliced_transposed_lazy_views_want_mask_and_thread_determinism():
             rtol=1e-12,
             atol=1e-12,
         )
+
+
+def test_sceptre_exact_cis_trans_parity_sidedness_and_pairwise_qc():
+    """Verify exact `approx=False` features:
+    1. Bit-for-bit `cis` vs `trans` agreement on `(stat, log2fc, pval)` for both `moi='low'` & `moi='high'`.
+    2. Directional `side` (`'left'`, `'right'`, `'both'`) ordering on knockdowns vs activations.
+    3. Pairwise QC (`min_nonzero_trt`, `min_nonzero_ctrl`) `NaN` masking & BH `padj` over finite pairs only.
+    4. Clean fallback to `complement` when `moi='low'` has 0 NTC cells, and explicit `resampling_mechanism`.
+    """
+    rng = np.random.default_rng(2026)
+    N, G = 600, 32
+    labels = np.array(["NTC"] * 300 + ["g_kd"] * 150 + ["g_act"] * 150, dtype=object)
+    batch = np.where(rng.integers(0, 2, size=N) == 1, "B1", "B0")
+    mu = np.exp(rng.normal(0.0, 0.35, size=(N, 1))) * rng.uniform(0.8, 3.0, size=(1, G))
+    mu[labels == "g_kd", 0] *= 0.22
+    mu[labels == "g_act", 1] *= 3.80
+    counts = rng.poisson(rng.gamma(3.0, mu / 3.0)).astype(np.int32)
+    # Make gene_31 sparse: only 2 nonzero cells in g_kd and 3 in NTC (fails min_nonzero_trt=5)
+    counts[:, 31] = 0
+    counts[300:302, 31] = 3
+    counts[0:3, 31] = 2
+    X = sscm.SSCMMatrix(sp.csr_matrix(counts, dtype=np.int32))
+    cov_df = pd.DataFrame({"batch": batch})
+
+    cis_pairs = [("g_kd", "gene_0"), ("g_act", "gene_1"), ("g_kd", "gene_5"), ("g_kd", "gene_31")]
+    for moi_mode in ("low", "high"):
+        r_tr = sceptre_crt(
+            X,
+            labels,
+            covariates=cov_df,
+            moi=moi_mode,
+            min_nonzero_trt=5,
+            min_nonzero_ctrl=5,
+            n_resamples=199,
+            b2_resamples=499,
+            b3_resamples=999,
+            seed=77,
+        )
+        r_ci = sceptre_crt(
+            X,
+            labels,
+            covariates=cov_df,
+            pairs="cis",
+            cis_pairs=cis_pairs,
+            moi=moi_mode,
+            min_nonzero_trt=5,
+            min_nonzero_ctrl=5,
+            n_resamples=199,
+            b2_resamples=499,
+            b3_resamples=999,
+            seed=77,
+        )
+        tr_idx = r_tr.table.set_index(["guide", "gene"])
+        for row in r_ci.table.itertuples():
+            ref = tr_idx.loc[(row.guide, row.gene)]
+            if row.gene == "gene_31":
+                assert np.isnan(row.stat) and np.isnan(row.pval) and np.isnan(row.log2fc) and np.isnan(row.padj)
+                assert np.isnan(ref["stat"]) and np.isnan(ref["pval"])
+            else:
+                np.testing.assert_allclose(
+                    [row.log2fc, row.stat, row.pval],
+                    [ref["log2fc"], ref["stat"], ref["pval"]],
+                    rtol=1e-13,
+                    atol=1e-13,
+                )
+        # BH padj must adjust strictly over the finite p-values (matching R stats::p.adjust)
+        fin_mask = np.isfinite(r_ci.table["pval"].to_numpy())
+        assert int(fin_mask.sum()) == 3
+        np.testing.assert_allclose(
+            r_ci.table.loc[fin_mask, "padj"].to_numpy(),
+            bh_adjust(r_ci.table.loc[fin_mask, "pval"].to_numpy()),
+            rtol=1e-14,
+            atol=1e-14,
+        )
+
+    # Sidedness check: left-sided resolves knockdown & ignores activation; right-sided vice versa
+    r_left = sceptre_crt(
+        X, labels, covariates=cov_df, pairs="cis", cis_pairs=[("g_kd", "gene_0"), ("g_act", "gene_1")],
+        moi="low", side="left", n_resamples=199, b2_resamples=499, seed=77,
+    )
+    r_right = sceptre_crt(
+        X, labels, covariates=cov_df, pairs="cis", cis_pairs=[("g_kd", "gene_0"), ("g_act", "gene_1")],
+        moi="low", side="right", n_resamples=199, b2_resamples=499, seed=77,
+    )
+    assert r_left.table.loc[0, "pval"] < 1e-6 and r_left.table.loc[1, "pval"] > 0.90
+    assert r_right.table.loc[1, "pval"] < 1e-6 and r_right.table.loc[0, "pval"] > 0.90
+
+    # Explicit CRT mechanism in low-MOI & fallback when 0 NTC cells exist
+    r_low_crt = sceptre_crt(
+        X, labels, covariates=cov_df, pairs="cis", cis_pairs=[("g_kd", "gene_0")],
+        moi="low", resampling_mechanism="crt", n_resamples=99, b2_resamples=1999, seed=11,
+    )
+    assert r_low_crt.extra["resampling_mechanism"] == "crt"
+    assert r_low_crt.table.loc[0, "pval"] < 1e-5
+
+    no_ntc_labels = np.where(labels == "NTC", "g_other", labels)
+    r_fallback = sceptre_crt(
+        X, no_ntc_labels, covariates=cov_df, pairs="cis", cis_pairs=[("g_kd", "gene_0")],
+        moi="low", n_resamples=99, b2_resamples=299, seed=11,
+    )
+    assert r_fallback.extra["control_group"] == "complement"
+    assert r_fallback.table.loc[0, "pval"] < 1e-5
+

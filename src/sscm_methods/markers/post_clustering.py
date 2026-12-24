@@ -28,14 +28,14 @@ import numpy as np
 import pandas as pd
 import scipy.linalg
 import scipy.sparse as sp
-from scipy.sparse.linalg import eigsh
 from scipy.spatial import cKDTree
 import scipy.stats
 from scipy.cluster.vq import kmeans2
 import sscm
 
 from .._core.build_ext import load_or_build_c_module
-from .._input import ClusteringResult, DEResult, PreparedMatrix, bh_adjust
+from .._input import ClusteringResult, DEResult, PreparedMatrix
+from .._wilcoxon import wilcoxon
 from .combinatorial import _prepare_canonical_pm
 
 _C = load_or_build_c_module("_c_combinatorial", "c_combinatorial.c")
@@ -408,7 +408,7 @@ def _pipeline_cluster_and_wilcoxon(
     n_obs, m_cols = x_norm.shape
     labels = _spectral_cluster_k(x_emb, int(k_cl), auto_eigengap=False, seed=seed)
     k_act = max(1, int(labels.max(initial=0)) + 1)
-    z_mat = x_norm.wilcoxon(labels, k_act)  # [k_act, m_cols]
+    z_mat = wilcoxon(x_norm, labels, k_act)  # [k_act, m_cols]
     z_max = np.max(np.abs(z_mat), axis=0)
 
     # Compute log2 fold change of best-contrasting cluster vs rest on normalized expression
@@ -612,7 +612,7 @@ def cluster_de(
         val_arr = np.frombuffer(b_val, dtype=np.int32, count=int(nnz_c)).copy()
         null_csr_chunks.append(sp.csr_matrix((val_arr, idx_arr, ip_out), shape=(cur_b, m_hvg), dtype=np.int32))
 
-    x_null_raw = sscm.from_csr_chunks(null_csr_chunks, n_cols=m_hvg, dtype=np.int32)
+    x_null_raw = sscm.SSCMMatrix.from_csr_chunks(null_csr_chunks, n_cols=m_hvg, dtype=np.int32)
     del null_csr_chunks
 
     # ------------------------------------------------------------------

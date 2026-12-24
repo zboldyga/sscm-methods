@@ -24,6 +24,7 @@ import sscm
 
 from .._core.build_ext import load_or_build_c_module
 from .._input import PanelResult
+from .._wilcoxon import wilcoxon
 from .combinatorial import _encode_clusters, _prepare_canonical_pm
 
 _C = load_or_build_c_module("_c_combinatorial", "c_combinatorial.c")
@@ -256,7 +257,7 @@ def spapros_probes(
     z_wcx_valid: np.ndarray | None = None
     de_local_per_k: list[np.ndarray] = []
     if codes is not None and n_clusters > 1:
-        z_wcx_valid = x_valid.wilcoxon(codes, n_clusters)  # [K, len(valid_cols)]
+        z_wcx_valid = wilcoxon(x_valid, codes, n_clusters)  # [K, len(valid_cols)]
         de_quota = max(int(n_de_per_cluster) * 4, 16)
         for k in range(n_clusters):
             zk_pen = np.maximum(z_wcx_valid[k], 0.0) * penalties[valid_cols]

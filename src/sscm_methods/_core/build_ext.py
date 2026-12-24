@@ -23,12 +23,12 @@ def load_or_build_c_module(mod_stem: str, c_filename: str) -> ModuleType:
     """Import `sscm_methods._core.<mod_stem>` from `<mod_stem>.abi3.so`, compiling if missing or stale."""
     c_path = CORE_DIR / c_filename
     so_path = CORE_DIR / f"{mod_stem}.abi3.so"
-    hdr_path = CORE_DIR / "common.h"
+    hdr_paths = (CORE_DIR / "common.h", CORE_DIR / "methods_core.h", CORE_DIR / "sscm_c_api.h")
 
     need_build = not so_path.is_file()
     if not need_build and c_path.is_file():
         so_mtime = so_path.stat().st_mtime
-        if c_path.stat().st_mtime > so_mtime or (hdr_path.is_file() and hdr_path.stat().st_mtime > so_mtime):
+        if c_path.stat().st_mtime > so_mtime or any(hp.is_file() and hp.stat().st_mtime > so_mtime for hp in hdr_paths):
             need_build = True
 
     if need_build:
@@ -76,9 +76,16 @@ def build_c_module(mod_stem: str, c_filename: str) -> Path:
             "Accelerate",
         ])
     else:
-        cmd.extend(["-shared", "-fPIC"])
+        cmd.extend(["-shared", "-fPIC", "-march=native", "-fno-math-errno"])
+        for inc_cblas in ("/usr/include/x86_64-linux-gnu", "/usr/include/openblas", "/usr/include"):
+            if (Path(inc_cblas) / "cblas.h").exists():
+                cmd.extend([f"-I{inc_cblas}", "-DSM_USE_OPENBLAS=1"])
+                break
 
-    cmd.extend([str(c_path), "-lm", "-o", str(so_path)])
+    extra_libs = ["-lm"]
+    if any(arg == "-DSM_USE_OPENBLAS=1" for arg in cmd):
+        extra_libs.insert(0, "-lopenblas")
+    cmd.extend([str(c_path), *extra_libs, "-o", str(so_path)])
     subprocess.run(cmd, check=True)
     if platform.system() == "Darwin":
         subprocess.run(["codesign", "-s", "-", "-f", str(so_path)], check=True)
