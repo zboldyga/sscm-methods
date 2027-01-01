@@ -58,7 +58,7 @@ archs = ["native"]
 test-requires = ["pytest", "scikit-learn", "anndata", "statsmodels"]
 test-command = [
     "python -c \"import sscm_methods as sm; print('sscm_methods', sm.__version__)\"",
-    "python -m pytest -q -p no:cacheprovider {project}/tests/test_sscm_methods.py {project}/tests/test_wilcoxon_scipy_parity.py",
+    "python -m pytest -q -p no:cacheprovider -o pythonpath= {project}/tests/test_sscm_methods.py {project}/tests/test_wilcoxon_scipy_parity.py",
 ]
 
 [tool.cibuildwheel.macos.environment]
