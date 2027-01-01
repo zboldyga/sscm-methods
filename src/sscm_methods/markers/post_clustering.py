@@ -612,7 +612,7 @@ def cluster_de(
         val_arr = np.frombuffer(b_val, dtype=np.int32, count=int(nnz_c)).copy()
         null_csr_chunks.append(sp.csr_matrix((val_arr, idx_arr, ip_out), shape=(cur_b, m_hvg), dtype=np.int32))
 
-    x_null_raw = sscm.SSCMMatrix.from_csr_chunks(null_csr_chunks, n_cols=m_hvg, dtype=np.int32)
+    x_null_raw = sscm.SSCMMatrix.from_csr_chunks(null_csr_chunks, n_cols=m_hvg)
     del null_csr_chunks
 
     # ------------------------------------------------------------------

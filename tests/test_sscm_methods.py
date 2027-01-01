@@ -143,7 +143,7 @@ def test_prepare_spatial_graph_edge_cases() -> None:
 
 
 @pytest.mark.parametrize("tile_height", [1, 16])
-@pytest.mark.parametrize("dt", [np.float32, np.float64, np.int32])
+@pytest.mark.parametrize("dt", [np.float32, np.float64, np.uint32])
 def test_morans_i_and_spatial_lag_all_paths(tile_height: int, dt: type) -> None:
     rng = np.random.default_rng(2026)
     n_obs, n_var = 180, 48
@@ -263,7 +263,7 @@ def test_wilcoxon_rank_dtype_and_validation() -> None:
     st = sscm.Store.from_csr(sp.csr_matrix(counts), cut_step=8, tile_height=1)
     x_f32 = np.log1p(sscm.SSCMMatrix(st, dtype=np.float32) * r_mult).astype(np.float32)
     csr_f32_dense = x_f32.tocsr().toarray().astype(np.float64)
-    f64_dense = x_f32.astype(np.float64).toarray()
+    f64_dense = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * r_mult).toarray()
     assert len(np.unique(csr_f32_dense[:20, 0])) == 1
     assert len(np.unique(f64_dense[:20, 0])) == 2
 
@@ -276,9 +276,9 @@ def test_wilcoxon_rank_dtype_and_validation() -> None:
     np.testing.assert_allclose(z_f64, exp_f64, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(z_view, exp_view, rtol=1e-13, atol=1e-13)
 
-    # `float32` + constant-column offset under `rank_dtype="view"` must preserve `float32` post-offset rounding ties
+    # `float32` Layer-1 + constant-column offset (`float64` offset view) preserves Layer-1 `float32` rounding ties
     col_off = np.array([[1e6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
-    x_f32_off = (x_f32 + col_off).astype(np.float32)
+    x_f32_off = x_f32 + col_off
     z_off_view = wilcoxon(x_f32_off, gid, n_groups, rank_dtype="view")
     exp_off_view = _reference_wilcoxon(
         x_f32_off.toarray().astype(np.float64), gid, n_groups, ref_group=-1, tie_correct=True

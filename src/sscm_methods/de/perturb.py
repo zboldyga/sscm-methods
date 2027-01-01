@@ -49,10 +49,10 @@ def _get_c_mod():
 
 
 def _unwrap_sscm_to_raw(X: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
-    """Recover zero-copy raw `int32` count `SSCMMatrix` view from any lazy/multi/transposed `SSCMMatrix`."""
-    if X.is_raw and X.dtype == np.dtype(np.int32):
+    """Recover zero-copy raw `uint32` count `SSCMMatrix` view from any lazy/multi/transposed `SSCMMatrix`."""
+    if X.is_raw and X.dtype == np.dtype(np.uint32):
         return X
-    raw_pipe = sscm.SSCMMatrix(X._store, dtype=np.int32)._pipe
+    raw_pipe = sscm.SSCMMatrix(X._store)._pipe
     if X._multi is not None:
         m = X._multi
         r_idx = np.empty(len(m.pipe_of_row), dtype=np.int64)
@@ -72,17 +72,17 @@ def _unwrap_sscm_to_raw(X: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
 
 def _prepare_count_matrix(data: Any, *, layer: str | None = None) -> PreparedMatrix:
     """Wrap `prepare_matrix` while unwrapping lazy `SSCMMatrix` views and re-orienting transposed views."""
-    if isinstance(data, sscm.SSCMMatrix) and (not data.is_raw or data.dtype != np.dtype(np.int32)):
+    if isinstance(data, sscm.SSCMMatrix) and (not data.is_raw or data.dtype != np.dtype(np.uint32)):
         data = _unwrap_sscm_to_raw(data)
     pm = prepare_matrix(data, layer=layer)
     need_rebuild = False
     X_raw = pm.X_raw
-    if not X_raw.is_raw or X_raw.dtype != np.dtype(np.int32):
+    if not X_raw.is_raw or X_raw.dtype != np.dtype(np.uint32):
         X_raw = _unwrap_sscm_to_raw(X_raw)
         need_rebuild = True
     if X_raw._T:
         try:
-            X_raw = sscm.SSCMMatrix(X_raw.tocsr(), dtype=np.int32)
+            X_raw = sscm.SSCMMatrix(X_raw.tocsr())
             need_rebuild = True
         except sscm.MemoryLimitError:
             pass

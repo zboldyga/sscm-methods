@@ -164,7 +164,7 @@ def test_wilcoxon_rank_dtype_float64_vs_view_float32_ties():
 
     X_f32 = np.log1p(sscm.SSCMMatrix(sp.csr_matrix(counts), dtype=np.float32) * r_mult).astype(np.float32)
     csr_f32_dense = X_f32.tocsr().toarray().astype(np.float64)
-    f64_dense = X_f32.astype(np.float64).toarray()
+    f64_dense = np.log1p(sscm.SSCMMatrix(sp.csr_matrix(counts), dtype=np.float64) * r_mult).toarray()
     # Confirm the two dense representations genuinely have different tie counts on column 0!
     assert len(np.unique(csr_f32_dense[:20, 0])) == 1
     assert len(np.unique(f64_dense[:20, 0])) == 2

@@ -7,11 +7,79 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <math.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#ifndef restrict
+#define restrict __restrict
+#endif
+#include <intrin.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+typedef volatile LONG sm_atomic_i32;
+typedef volatile LONGLONG sm_atomic_i64;
+static inline void sm_atomic_i32_init(sm_atomic_i32 *p, int v) { *p = (LONG)v; }
+static inline void sm_atomic_i32_store(sm_atomic_i32 *p, int v) { InterlockedExchange(p, (LONG)v); }
+static inline int sm_atomic_i32_load(const sm_atomic_i32 *p) {
+    return (int)InterlockedCompareExchange((LONG *)p, 0, 0);
+}
+static inline void sm_atomic_i64_init(sm_atomic_i64 *p, int64_t v) { *p = (LONGLONG)v; }
+static inline int64_t sm_atomic_i64_fetch_add(sm_atomic_i64 *p, int64_t v) {
+    return (int64_t)InterlockedExchangeAdd64(p, (LONGLONG)v);
+}
+#else
+#include <stdatomic.h>
+typedef _Atomic int sm_atomic_i32;
+typedef _Atomic int64_t sm_atomic_i64;
+static inline void sm_atomic_i32_init(sm_atomic_i32 *p, int v) { atomic_init(p, v); }
+static inline void sm_atomic_i32_store(sm_atomic_i32 *p, int v) {
+    atomic_store_explicit(p, v, memory_order_relaxed);
+}
+static inline int sm_atomic_i32_load(const sm_atomic_i32 *p) {
+    return atomic_load_explicit((sm_atomic_i32 *)p, memory_order_relaxed);
+}
+static inline void sm_atomic_i64_init(sm_atomic_i64 *p, int64_t v) { atomic_init(p, v); }
+static inline int64_t sm_atomic_i64_fetch_add(sm_atomic_i64 *p, int64_t v) {
+    return atomic_fetch_add_explicit(p, v, memory_order_relaxed);
+}
+#endif
+
+#if defined(_WIN32)
+typedef CRITICAL_SECTION pthread_mutex_t;
+static inline int pthread_mutex_init(pthread_mutex_t *m, const void *attr) {
+    (void)attr;
+    InitializeCriticalSection(m);
+    return 0;
+}
+static inline int pthread_mutex_lock(pthread_mutex_t *m) {
+    EnterCriticalSection(m);
+    return 0;
+}
+static inline int pthread_mutex_unlock(pthread_mutex_t *m) {
+    LeaveCriticalSection(m);
+    return 0;
+}
+static inline int pthread_mutex_destroy(pthread_mutex_t *m) {
+    DeleteCriticalSection(m);
+    return 0;
+}
+#endif
 
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
@@ -30,14 +98,24 @@
 #endif
 
 static inline int sm_popcnt64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (int)__popcnt64(x);
+#else
     return __builtin_popcountll(x);
+#endif
 }
 
 static inline int sm_ctz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (int)idx;
+#else
     return __builtin_ctzll(x);
+#endif
 }
 
-/* ---------------- Lightweight work-stealing / atomic-counter pthread parallel_for ---------------- */
+/* ---------------- Lightweight work-stealing / atomic-counter parallel_for ---------------- */
 
 typedef void (*sm_par_fn)(void *ctx, int64_t idx, int tid);
 
@@ -46,7 +124,7 @@ typedef struct {
     void *ctx;
     int64_t n_items;
     int64_t grain;
-    _Atomic int64_t next_idx;
+    sm_atomic_i64 next_idx;
 } sm_par_state;
 
 typedef struct {
@@ -54,13 +132,31 @@ typedef struct {
     int tid;
 } sm_worker_arg;
 
+#if defined(_WIN32)
+static unsigned __stdcall sm_win_worker_entry(void *varg) {
+    sm_worker_arg *wa = (sm_worker_arg *)varg;
+    sm_par_state *st = wa->st;
+    int tid = wa->tid;
+    int64_t g = st->grain;
+    for (;;) {
+        int64_t i0 = sm_atomic_i64_fetch_add(&st->next_idx, g);
+        if (i0 >= st->n_items) break;
+        int64_t i1 = i0 + g;
+        if (i1 > st->n_items) i1 = st->n_items;
+        for (int64_t i = i0; i < i1; i++) {
+            st->fn(st->ctx, i, tid);
+        }
+    }
+    return 0u;
+}
+#else
 static void *sm_worker_entry(void *varg) {
     sm_worker_arg *wa = (sm_worker_arg *)varg;
     sm_par_state *st = wa->st;
     int tid = wa->tid;
     int64_t g = st->grain;
     for (;;) {
-        int64_t i0 = atomic_fetch_add_explicit(&st->next_idx, g, memory_order_relaxed);
+        int64_t i0 = sm_atomic_i64_fetch_add(&st->next_idx, g);
         if (i0 >= st->n_items) break;
         int64_t i1 = i0 + g;
         if (i1 > st->n_items) i1 = st->n_items;
@@ -70,6 +166,7 @@ static void *sm_worker_entry(void *varg) {
     }
     return NULL;
 }
+#endif
 
 static inline void sm_parallel_for(int64_t n_items, int n_threads, int64_t grain, sm_par_fn fn, void *ctx) {
     if (n_items <= 0) return;
@@ -91,10 +188,29 @@ static inline void sm_parallel_for(int64_t n_items, int n_threads, int64_t grain
     st.ctx = ctx;
     st.n_items = n_items;
     st.grain = grain;
-    atomic_init(&st.next_idx, 0);
+    sm_atomic_i64_init(&st.next_idx, 0);
 
-    pthread_t th[32];
     sm_worker_arg args[32];
+#if defined(_WIN32)
+    HANDLE th[32];
+    int n_spawned = 0;
+    for (int t = 1; t < nt; t++) {
+        args[t].st = &st;
+        args[t].tid = t;
+        uintptr_t h = _beginthreadex(NULL, 0, sm_win_worker_entry, &args[t], 0, NULL);
+        if (h != 0) {
+            th[n_spawned++] = (HANDLE)h;
+        }
+    }
+    args[0].st = &st;
+    args[0].tid = 0;
+    sm_win_worker_entry(&args[0]);
+    for (int t = 0; t < n_spawned; t++) {
+        WaitForSingleObject(th[t], INFINITE);
+        CloseHandle(th[t]);
+    }
+#else
+    pthread_t th[32];
     for (int t = 1; t < nt; t++) {
         args[t].st = &st;
         args[t].tid = t;
@@ -106,6 +222,7 @@ static inline void sm_parallel_for(int64_t n_items, int n_threads, int64_t grain
     for (int t = 1; t < nt; t++) {
         pthread_join(th[t], NULL);
     }
+#endif
 }
 
 /* ---------------- Deterministic SplitMix64 / Xoshiro256+ PRNG ---------------- */

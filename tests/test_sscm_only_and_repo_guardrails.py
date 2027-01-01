@@ -70,12 +70,10 @@ def test_accepts_sscm_matrix_store_lazy_view_and_sscm_anndata() -> None:
     np.testing.assert_allclose(pm_t_lazy.lib_sizes, np.asarray(X_sscm.T.sum(axis=1)).ravel())
 
 
-def test_private_repository_guardrails() -> None:
+def test_public_release_metadata_guardrails() -> None:
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert "Private :: Do Not Upload" in pyproject
-
-    pre_push = REPO_ROOT / ".git" / "hooks" / "pre-push"
-    assert pre_push.is_file(), "Expected .git/hooks/pre-push guardrail hook"
-    assert os.access(pre_push, os.X_OK), "Expected .git/hooks/pre-push to be executable"
-    hook_src = pre_push.read_text(encoding="utf-8")
-    assert "isPrivate" in hook_src
+    assert "Private :: Do Not Upload" not in pyproject
+    assert 'version = "0.1.0"' in pyproject
+    assert "BSD-3-Clause" in pyproject
+    assert (REPO_ROOT / "LICENSE").is_file()
+    assert sm.__version__ == "0.1.0"

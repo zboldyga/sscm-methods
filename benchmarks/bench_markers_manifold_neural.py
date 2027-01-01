@@ -101,7 +101,7 @@ def make_realistic_manifold_atlas(
     X_raw_csr.sum_duplicates()
     X_raw_csr.sort_indices()
 
-    X_sscm = sscm.SSCMMatrix(sscm.encode_csr(X_raw_csr), dtype=np.int32)
+    X_sscm = sscm.SSCMMatrix(sscm.encode_csr(X_raw_csr))
     lib = np.asarray(X_raw_csr.sum(axis=1), dtype=np.float64).ravel()
     inv_sf = np.where(lib > 0.0, 1e4 / lib, 1.0)
     X_norm_csr = (X_sscm.astype(np.float64) * inv_sf[:, None])

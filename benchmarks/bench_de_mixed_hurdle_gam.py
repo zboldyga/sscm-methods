@@ -123,7 +123,7 @@ def main() -> None:
 
     X_csr = sp.csr_matrix(counts_dense)
     X_csc = X_csr.tocsc()
-    X_sscm = sscm.SSCMMatrix(X_csr, dtype=np.int32)
+    X_sscm = sscm.SSCMMatrix(X_csr)
 
     lib_sizes = np.asarray(X_sscm.sum(axis=1), dtype=np.float64).ravel()
     s_off = lib_sizes / np.mean(lib_sizes)

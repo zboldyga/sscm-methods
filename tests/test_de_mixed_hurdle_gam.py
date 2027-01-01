@@ -49,7 +49,7 @@ from sscm_methods.de.hurdle import eval_woodbury_reml_single
 
 def _make_sscm_counts(counts_dense: np.ndarray) -> sscm.SSCMMatrix:
     csr = sp.csr_matrix(np.asarray(counts_dense, dtype=np.int32))
-    return sscm.SSCMMatrix(csr, dtype=np.int32)
+    return sscm.SSCMMatrix(csr)
 
 
 def _simulate_multidonor_nb(
@@ -1204,14 +1204,14 @@ def test_noncontiguous_multitile_permuted_and_transposed_sscm_views() -> None:
     counts[:, -1] = 2
 
     csr_full = sp.csr_matrix(counts)
-    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32, tile_height=64)
-    X_full_from_T = sscm.SSCMMatrix(sp.csr_matrix(counts.T), dtype=np.int32, tile_height=64).T
+    X_full = sscm.SSCMMatrix(csr_full, tile_height=64)
+    X_full_from_T = sscm.SSCMMatrix(sp.csr_matrix(counts.T), tile_height=64).T
 
     # Non-contiguous permuted rows + permuted/strided columns across multiple SSCM tiles
     row_idx = rng.permutation(N_full)[:280]
     col_idx = np.concatenate([rng.permutation(G_full)[:110], np.arange(520, 610, 3)])
 
-    X_fresh = sscm.SSCMMatrix(sp.csr_matrix(counts[row_idx][:, col_idx]), dtype=np.int32)
+    X_fresh = sscm.SSCMMatrix(sp.csr_matrix(counts[row_idx][:, col_idx]))
     X_view = X_full[row_idx, :][:, col_idx]
     X_view_T = X_full_from_T[row_idx, :][:, col_idx]
     X_lazy_view = np.log1p(X_view.astype(np.float64) * 5.0)

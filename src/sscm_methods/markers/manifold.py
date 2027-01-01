@@ -57,7 +57,7 @@ def _validate_sscm_input(data: Any, *, layer: str | None = None) -> None:
 
 def _recover_raw_sscm_view(mat: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
     """Recover zero-copy raw integer count `SSCMMatrix` view from a lazy transformed `SSCMMatrix`."""
-    base_raw = sscm.SSCMMatrix(mat._store, dtype=np.int32)
+    base_raw = sscm.SSCMMatrix(mat._store)
     if mat._multi is not None:
         base_ridx = np.empty(mat._base_rows, dtype=np.int64)
         for p_idx in range(mat._multi.n_pipes):

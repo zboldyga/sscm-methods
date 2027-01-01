@@ -921,15 +921,15 @@ def test_sscm_sliced_transposed_lazy_views_want_mask_and_thread_determinism():
     N_full, G_full = 360, 220
     csr_full = sp.random(N_full, G_full, density=0.20, format="csr", random_state=rng)
     csr_full.data = rng.integers(1, 110, size=csr_full.nnz, dtype=np.int32)
-    X_full = sscm.SSCMMatrix(csr_full, dtype=np.int32)
+    X_full = sscm.SSCMMatrix(csr_full)
 
     row_idx = np.array([i for i in range(N_full) if (i % 3 != 1)], dtype=np.int64)[::-1]
     col_idx = np.array([3, 190, 45, 205, 12, 140, 88, 215, 7, 101, 64, 177, 29, 199, 51, 95], dtype=np.int64)
 
     X_view = X_full[row_idx, :][:, col_idx]
     csr_sub = csr_full[row_idx, :][:, col_idx].tocsr()
-    X_compact = sscm.SSCMMatrix(csr_sub, dtype=np.int32)
-    X_trans = sscm.SSCMMatrix(csr_sub.T.tocsr(), dtype=np.int32).T
+    X_compact = sscm.SSCMMatrix(csr_sub)
+    X_trans = sscm.SSCMMatrix(csr_sub.T.tocsr()).T
     X_lazy = np.log1p(X_view.astype(np.float64))
 
     N_sub = len(row_idx)

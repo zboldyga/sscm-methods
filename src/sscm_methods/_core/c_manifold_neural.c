@@ -222,7 +222,7 @@ typedef struct {
     int D;
     int k;
     int tile_m;
-    _Atomic int alloc_err;
+    sm_atomic_i32 alloc_err;
 } knn_full_tile_ctx;
 
 static void knn_full_tile_worker(void *vctx, int64_t tile_id, int tid) {
@@ -244,7 +244,7 @@ static void knn_full_tile_worker(void *vctx, int64_t tile_id, int tid) {
         free(G_tile);
         free(cand_d2);
         free(cand_idx);
-        atomic_store_explicit(&ctx->alloc_err, 1, memory_order_relaxed);
+        sm_atomic_i32_store(&ctx->alloc_err, 1);
         return;
     }
 
@@ -374,7 +374,7 @@ static PyObject *py_knn_euclidean_f32(PyObject *self, PyObject *args) {
 
     knn_full_tile_ctx fctx;
     memset(&fctx, 0, sizeof(fctx));
-    atomic_init(&fctx.alloc_err, 0);
+    sm_atomic_i32_init(&fctx.alloc_err, 0);
 
     Py_BEGIN_ALLOW_THREADS
     const double inv_N = 1.0 / (double)N;
@@ -410,7 +410,7 @@ static PyObject *py_knn_euclidean_f32(PyObject *self, PyObject *args) {
     sm_parallel_for(n_tiles, n_threads, 1, knn_full_tile_worker, &fctx);
     Py_END_ALLOW_THREADS
 
-    int had_err = atomic_load_explicit(&fctx.alloc_err, memory_order_relaxed);
+    int had_err = sm_atomic_i32_load(&fctx.alloc_err);
     free(col_mean);
     free(X64);
     free(norms);

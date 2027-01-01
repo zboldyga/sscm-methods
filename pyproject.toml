@@ -1,25 +1,69 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sscm-methods"
 version = "0.1.0"
-description = "Private SSCM-native differential expression, marker panel selection, and post-clustering inference"
+description = "Differential expression, spatial autocorrelation, marker panel selection, and post-clustering inference for SSCM"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Zach Boldyga" }]
+keywords = [
+    "single-cell",
+    "differential expression",
+    "spatial transcriptomics",
+    "marker selection",
+    "sparse matrix",
+    "count matrix",
+    "sscm",
+]
 classifiers = [
-    "Private :: Do Not Upload",
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering",
 ]
 dependencies = [
+    "sscm>=0.1.0",
     "numpy>=1.26",
-    "scipy>=1.11",
+    "scipy>=1.14",
     "pandas>=2.0",
-    "sscm>=1.0.0",
 ]
 
+[project.urls]
+Source = "https://github.com/zboldyga/sscm-methods"
+
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "scikit-learn>=1.4", "anndata>=0.10"]
+anndata = ["anndata>=0.11"]
+test = ["pytest>=8.0", "scikit-learn>=1.4", "anndata>=0.11", "statsmodels>=0.14"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sscm_methods = ["py.typed"]
+
+[tool.cibuildwheel]
+build = "cp311-*"
+skip = "*-win32 *_i686 *-musllinux*"
+archs = ["native"]
+test-requires = ["pytest", "scikit-learn", "anndata", "statsmodels"]
+test-sources = ["tests"]
+test-command = [
+    "python -c \"import sscm_methods as sm; print('sscm_methods', sm.__version__)\"",
+    "python -m pytest -q -p no:cacheprovider tests/test_sscm_methods.py tests/test_wilcoxon_scipy_parity.py",
+]
+
+[tool.cibuildwheel.macos.environment]
+MACOSX_DEPLOYMENT_TARGET = "13.3"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

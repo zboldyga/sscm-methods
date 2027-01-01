@@ -29,7 +29,7 @@ def _unwrap_raw_sscm(mat: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
     """Recover underlying raw integer `SSCMMatrix` (`_T == False`, `is_identity == True`) from any SSCM view."""
     if not mat.is_identity:
         base = mat._base_matrix()
-        raw_view = sscm.SSCMMatrix(base._store, dtype=np.int32)
+        raw_view = sscm.SSCMMatrix(base._store)
         if getattr(base, "_multi", None) is not None:
             m = base._multi
             base_ridx = np.empty(base._base_rows, dtype=np.int64)
@@ -48,7 +48,7 @@ def _unwrap_raw_sscm(mat: sscm.SSCMMatrix) -> sscm.SSCMMatrix:
 
     if raw_view._T:
         # Re-orient transposed SSCM views so `group_reduce` and `sscm.linalg.pca` operate on un-transposed rows
-        raw_view = sscm.SSCMMatrix(raw_view.tocsr(), dtype=np.int32)
+        raw_view = sscm.SSCMMatrix(raw_view.tocsr())
     return raw_view
 
 

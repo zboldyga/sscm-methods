@@ -3237,7 +3237,7 @@ typedef struct {
     double *lfc_out;
     uint64_t seed;
     const int32_t *global_guide_ids;
-    _Atomic int err_flag;
+    sm_atomic_i32 err_flag;
 } sceptre_ntcells_par_guide_ctx;
 
 static void sceptre_ntcells_par_guide_worker(void *vctx, int64_t lp64, int tid) {
@@ -3257,7 +3257,7 @@ static void sceptre_ntcells_par_guide_worker(void *vctx, int64_t lp64, int tid) 
         ctx->stat_out, ctx->pval_out, ctx->lfc_out,
         ctx->seed, ctx->global_guide_ids[lp], 1
     );
-    if (rc != 0) atomic_store_explicit(&ctx->err_flag, 1, memory_order_relaxed);
+    if (rc != 0) sm_atomic_i32_store(&ctx->err_flag, 1);
 }
 
 static int sceptre_exact_ntcells_impl(
@@ -3394,9 +3394,9 @@ static int sceptre_exact_ntcells_impl(
             .stat_out = stat_out, .pval_out = pval_out, .lfc_out = lfc_out,
             .seed = seed, .global_guide_ids = global_guide_ids,
         };
-        atomic_init(&gctx.err_flag, 0);
+        sm_atomic_i32_init(&gctx.err_flag, 0);
         sm_parallel_for((int64_t)P_act, nt, 1, sceptre_ntcells_par_guide_worker, &gctx);
-        if (atomic_load_explicit(&gctx.err_flag, memory_order_relaxed)) rc = -1;
+        if (sm_atomic_i32_load(&gctx.err_flag)) rc = -1;
     } else {
         for (int lp = 0; lp < P_act; lp++) {
             rc = sceptre_run_one_guide_ntcells(

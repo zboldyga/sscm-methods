@@ -32,7 +32,7 @@ def _prepare_canonical_pm(data: Any, *, layer: str | None = None) -> PreparedMat
 
     if not getattr(x_in, "is_raw", True):
         # Recover exact underlying raw integer count view from lazy transformed SSCMMatrix
-        x_base = sscm.SSCMMatrix(x_in._store, dtype=np.int32)
+        x_base = sscm.SSCMMatrix(x_in._store)
         if getattr(x_in, "_row_idx", None) is not None:
             x_base = x_base[x_in._row_idx]
         if getattr(x_in, "_col_idx", None) is not None:
@@ -44,7 +44,7 @@ def _prepare_canonical_pm(data: Any, *, layer: str | None = None) -> PreparedMat
 
     if getattr(x_in, "_T", False):
         # Re-encode transposed count view once with observations on rows (_T == False)
-        x_in = sscm.SSCMMatrix(x_in.tocsr(), dtype=np.int32)
+        x_in = sscm.SSCMMatrix(x_in.tocsr())
         need_rebuild = True
 
     if not need_rebuild:

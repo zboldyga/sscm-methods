@@ -1,47 +1,63 @@
-"""On-demand / build-time C11 (`Py_LIMITED_API=0x030B0000`) compiler helper for `sscm_methods._core`.
+"""Prebuilt extension loader with on-demand source-checkout compiler fallback for `sscm_methods._core`.
 
-Compiles individual C11 modules (`c_glm_gam.c`, `c_perturb_nhood.c`, `c_manifold_neural.c`,
-`c_combinatorial.c`) cleanly with `clang -O3 -std=gnu11 -pthread` (+ Apple `Accelerate` on macOS)
-without requiring `setuptools` at runtime.
+In installed wheels (`pip install sscm-methods`), imports precompiled `cp311-abi3` C extensions directly
+without invoking a compiler or writing to `site-packages`. In unbuilt git checkouts (`PYTHONPATH=src`),
+compiles C extensions on demand when `.c`/`.h` sources are present and newer than any local `.so`.
 """
 
 from __future__ import annotations
 
+import importlib
 import importlib.machinery
 import importlib.util
+import os
+from pathlib import Path
 import platform
 import subprocess
 import sys
 import sysconfig
-from pathlib import Path
+import tempfile
 from types import ModuleType
 
 CORE_DIR = Path(__file__).resolve().parent
 
 
-def load_or_build_c_module(mod_stem: str, c_filename: str) -> ModuleType:
-    """Import `sscm_methods._core.<mod_stem>` from `<mod_stem>.abi3.so`, compiling if missing or stale."""
-    c_path = CORE_DIR / c_filename
-    so_path = CORE_DIR / f"{mod_stem}.abi3.so"
+def _source_max_mtime(c_path: Path) -> float:
     hdr_paths = (CORE_DIR / "common.h", CORE_DIR / "methods_core.h", CORE_DIR / "sscm_c_api.h")
+    mtimes = [c_path.stat().st_mtime]
+    for hp in hdr_paths:
+        if hp.is_file():
+            mtimes.append(hp.stat().st_mtime)
+    return max(mtimes)
 
-    need_build = not so_path.is_file()
-    if not need_build and c_path.is_file():
-        so_mtime = so_path.stat().st_mtime
-        if c_path.stat().st_mtime > so_mtime or any(hp.is_file() and hp.stat().st_mtime > so_mtime for hp in hdr_paths):
-            need_build = True
 
-    if need_build:
-        build_c_module(mod_stem, c_filename)
-
-    fullname = f"sscm_methods._core.{mod_stem}"
+def load_or_build_c_module(mod_stem: str, c_filename: str) -> ModuleType:
+    """Import prebuilt `sscm_methods` C extension, falling back to local compilation in unbuilt source trees."""
+    fullname = "sscm_methods._ext" if mod_stem == "_ext" else f"sscm_methods._core.{mod_stem}"
     if fullname in sys.modules:
         return sys.modules[fullname]
+
+    c_path = CORE_DIR / c_filename
+    spec = importlib.util.find_spec(fullname)
+    if spec is not None and spec.origin is not None:
+        origin_p = Path(spec.origin)
+        if not c_path.is_file():
+            return importlib.import_module(fullname)
+        if origin_p.is_file() and origin_p.stat().st_mtime >= _source_max_mtime(c_path):
+            return importlib.import_module(fullname)
+
+    if not c_path.is_file():
+        return importlib.import_module(fullname)
+
+    so_path = CORE_DIR / f"{mod_stem}.abi3.so"
+    if not so_path.is_file() or so_path.stat().st_mtime < _source_max_mtime(c_path):
+        so_path = build_c_module(mod_stem, c_filename)
+
     loader = importlib.machinery.ExtensionFileLoader(fullname, str(so_path))
-    spec = importlib.util.spec_from_loader(fullname, loader)
-    if spec is None:
+    mod_spec = importlib.util.spec_from_loader(fullname, loader)
+    if mod_spec is None:
         raise ImportError(f"Could not create ModuleSpec for {so_path}")
-    module = importlib.util.module_from_spec(spec)
+    module = importlib.util.module_from_spec(mod_spec)
     loader.exec_module(module)
     sys.modules[fullname] = module
     return module
@@ -49,7 +65,12 @@ def load_or_build_c_module(mod_stem: str, c_filename: str) -> ModuleType:
 
 def build_c_module(mod_stem: str, c_filename: str) -> Path:
     c_path = CORE_DIR / c_filename
-    so_path = CORE_DIR / f"{mod_stem}.abi3.so"
+    out_dir = CORE_DIR
+    if not os.access(CORE_DIR, os.W_OK):
+        uid = getattr(os, "getuid", lambda: 0)()
+        out_dir = Path(tempfile.gettempdir()) / f"sscm_methods_ext_{uid}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+    so_path = out_dir / f"{mod_stem}.abi3.so"
     inc_dir = sysconfig.get_path("include")
     cc = "clang" if platform.system() == "Darwin" else "cc"
 
@@ -76,7 +97,7 @@ def build_c_module(mod_stem: str, c_filename: str) -> Path:
             "Accelerate",
         ])
     else:
-        cmd.extend(["-shared", "-fPIC", "-march=native", "-fno-math-errno"])
+        cmd.extend(["-shared", "-fPIC", "-fno-math-errno"])
         for inc_cblas in ("/usr/include/x86_64-linux-gnu", "/usr/include/openblas", "/usr/include"):
             if (Path(inc_cblas) / "cblas.h").exists():
                 cmd.extend([f"-I{inc_cblas}", "-DSM_USE_OPENBLAS=1"])
