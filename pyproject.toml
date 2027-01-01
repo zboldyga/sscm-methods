@@ -55,6 +55,8 @@ sscm_methods = ["py.typed"]
 build = "cp311-*"
 skip = "*-win32 *_i686 *-musllinux*"
 archs = ["native"]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 test-requires = ["pytest", "scikit-learn", "anndata", "statsmodels"]
 test-command = [
     "python -c \"import sscm_methods as sm; print('sscm_methods', sm.__version__)\"",
